@@ -1,0 +1,18 @@
+# Cloudflare 命名隧道配置模板（固定域名，Meta 回调可长期使用）
+#
+# 使用前提：已把域名 NS 托管到 Cloudflare，并完成 cloudflared tunnel login
+# 步骤：
+#   1) cloudflared tunnel login
+#   2) cloudflared tunnel create chatwoot          # 输出 Tunnel ID
+#   3) 把本文件复制为 config.yml，替换 <TUNNEL_ID> 与域名
+#   4) cloudflared tunnel route dns chatwoot chatwoot.你的域名.com
+#   5) cloudflared tunnel run --config config.yml chatwoot
+#   6) 把 deploy/chatwoot/.env 的 FRONTEND_URL 改成 https://chatwoot.你的域名.com 后重启 Chatwoot
+#
+tunnel: <TUNNEL_ID>
+credentials-file: C:\Users\74633\.cloudflared\<TUNNEL_ID>.json
+
+ingress:
+  - hostname: chatwoot.你的域名.com
+    service: http://localhost:3000
+  - service: http_status:404

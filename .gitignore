@@ -1,0 +1,28 @@
+# ===== 依赖与缓存（体积大、可重建） =====
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ===== 密钥与本地配置（绝不进仓库） =====
+config.json
+.env
+deploy/chatwoot/.env
+*.key
+*.pem
+secrets.*
+
+# ===== 运行数据与客户资料（体积大、含商业信息） =====
+data/uploads/
+data/chroma_db/
+data/inquiries.db
+*.log
+logs/
+
+# ===== 系统文件 =====
+Thumbs.db
+Desktop.ini
+.DS_Store

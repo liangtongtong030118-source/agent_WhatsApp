@@ -1,0 +1,25 @@
+# ===== 运行环境建议：Python 3.10 ~ 3.12（chromadb / torch 对新版本解释器支持滞后）=====
+# 安装：pip install -r requirements.txt
+
+# --- Web 后端 API ---
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
+python-multipart>=0.0.9
+pydantic>=2.6.0
+
+# --- 大模型 / HTTP ---
+openai>=1.30.0
+requests>=2.31.0
+
+# --- 文档解析与切片（markitdown 保留表格结构）---
+markitdown[all]>=0.1.0
+langchain-text-splitters>=0.2.0
+
+# --- 本地向量库与 Embedding ---
+chromadb>=0.4.24
+sentence-transformers>=2.7.0
+
+# --- 可视化管理后台与数据导出 ---
+streamlit>=1.36.0
+pandas>=2.2.0
+openpyxl>=3.1.2

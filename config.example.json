@@ -1,0 +1,117 @@
+{
+  "llm": {
+    "provider": "deepseek",
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key": "",
+    "model": "deepseek-chat",
+    "temperature": 0.3,
+    "max_tokens": 800,
+    "timeout": 60,
+    "max_retries": 2,
+    "history_messages": 8
+  },
+  "providers": {
+    "deepseek": {
+      "label": "DeepSeek 深度求索",
+      "base_url": "https://api.deepseek.com/v1",
+      "model": "deepseek-chat"
+    },
+    "qwen": {
+      "label": "阿里云百炼 Qwen",
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "model": "qwen-plus"
+    },
+    "doubao": {
+      "label": "字节豆包（火山方舟）",
+      "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+      "model": "doubao-pro-32k"
+    },
+    "zhipu": {
+      "label": "智谱 GLM",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "model": "glm-4-flash"
+    }
+  },
+  "chatwoot": {
+    "base_url": "http://localhost:3000",
+    "api_access_token": "",
+    "account_id": 1,
+    "webhook_secret": "",
+    "human_assignee_id": null,
+    "handoff_label": "ai-handoff"
+  },
+  "embedding": {
+    "model_name": "paraphrase-multilingual-MiniLM-L12-v2",
+    "device": "cpu",
+    "batch_size": 32
+  },
+  "rag": {
+    "collection_name": "kb_documents",
+    "top_k": 6,
+    "similarity_threshold": 0.35,
+    "chunk_size": 800,
+    "chunk_overlap": 120,
+    "max_context_chars": 5000
+  },
+  "debounce": {
+    "window_seconds": 4.0,
+    "max_wait_seconds": 15.0
+  },
+  "behavior": {
+    "enable_auto_reply": true,
+    "use_history": true,
+    "auto_handoff_on_no_knowledge": true,
+    "send_handoff_note": true,
+    "handoff_keywords": [
+      "人工",
+      "真人",
+      "转人工",
+      "human",
+      "agent",
+      "real person",
+      "speak to someone",
+      "sales manager",
+      "asesor",
+      "persona real",
+      "موظف",
+      "человек",
+      "оператор",
+      "atendente",
+      "conseiller"
+    ],
+    "small_talk_patterns": [
+      "hi",
+      "hello",
+      "hey",
+      "你好",
+      "您好",
+      "在吗",
+      "hola",
+      "buenas",
+      "bonjour",
+      "salut",
+      "مرحبا",
+      "السلام عليكم",
+      "привет",
+      "здравствуйте",
+      "ola",
+      "oi",
+      "thanks",
+      "thank you",
+      "谢谢",
+      "gracias",
+      "merci",
+      "شكرا",
+      "спасибо"
+    ]
+  },
+  "paths": {
+    "data_dir": "data",
+    "chroma_dir": "data/chroma_db",
+    "sqlite_path": "data/inquiries.db",
+    "upload_dir": "data/uploads"
+  },
+  "logging": {
+    "level": "INFO"
+  }
+}

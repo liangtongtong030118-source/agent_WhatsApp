@@ -1,0 +1,167 @@
+"""Chatwoot REST API 封装：发送回复、转人工改状态、分配客服、打标签、拉取会话历史。
+
+所有方法失败统一抛出 ChatwootError，并带上接口路径与响应片段，便于后台排查。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .config_manager import load_config
+
+
+class ChatwootError(RuntimeError):
+    """Chatwoot 接口调用异常。"""
+
+
+class ChatwootClient:
+    def __init__(self, config: dict | None = None):
+        self._config = config
+        conf = (self._config or load_config()).get("chatwoot") or {}
+        self.base_url = str(conf.get("base_url") or "").rstrip("/")
+        self.api_access_token = str(conf.get("api_access_token") or "")
+        self.account_id = conf.get("account_id") or 1
+        self.timeout = 20
+        self._session_obj: Any = None
+
+    # ------------------------------------------------------------------ #
+    # 基础请求
+    # ------------------------------------------------------------------ #
+    @property
+    def session(self) -> Any:
+        if self._session_obj is None:
+            import requests
+            from requests.adapters import HTTPAdapter
+
+            session = requests.Session()
+            try:
+                from urllib3.util.retry import Retry
+
+                retry = Retry(
+                    total=2,
+                    backoff_factor=0.5,
+                    status_forcelist=(429, 500, 502, 503, 504),
+                    allowed_methods=frozenset(["GET", "POST", "PATCH", "DELETE"]),
+                )
+                adapter = HTTPAdapter(max_retries=retry)
+            except Exception:  # noqa: BLE001 - 无 urllib3 重试模块时降级
+                adapter = HTTPAdapter()
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+            self._session_obj = session
+        return self._session_obj
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        if not self.base_url:
+            raise ChatwootError("未配置 Chatwoot base_url，请在管理后台填写后保存。")
+        if not self.api_access_token:
+            raise ChatwootError("未配置 Chatwoot api_access_token，请在管理后台填写后保存。")
+
+        url = f"{self.base_url}/api/v1/accounts/{self.account_id}{path}"
+        headers = {
+            "api_access_token": self.api_access_token,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        try:
+            response = self.session.request(method, url, headers=headers, timeout=self.timeout, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - 网络异常类型较多
+            raise ChatwootError(f"请求 Chatwoot 失败：{exc}") from exc
+
+        if response.status_code >= 400:
+            raise ChatwootError(
+                f"Chatwoot 接口 {method} {path} 返回 {response.status_code}：{response.text[:300]}"
+            )
+        if not response.content:
+            return {}
+        try:
+            return response.json()
+        except ValueError:
+            return {}
+
+    # ------------------------------------------------------------------ #
+    # 业务接口
+    # ------------------------------------------------------------------ #
+    def send_message(
+        self,
+        conversation_id: int | str,
+        content: str,
+        message_type: str = "outgoing",
+        private: bool = False,
+    ) -> dict:
+        """发送机器人回复；private=True 时为仅客服可见的备注。"""
+        return self._request(
+            "POST",
+            f"/conversations/{conversation_id}/messages",
+            json={"content": content, "message_type": message_type, "private": private},
+        )
+
+    def toggle_status(self, conversation_id: int | str, status: str = "open") -> dict:
+        """变更会话状态，status='open' 即转人工（重新打开）。"""
+        return self._request(
+            "POST",
+            f"/conversations/{conversation_id}/toggle_status",
+            json={"status": status},
+        )
+
+    def assign(self, conversation_id: int | str, assignee_id: int | str) -> dict:
+        return self._request(
+            "POST",
+            f"/conversations/{conversation_id}/assignments",
+            json={"assignee_id": int(assignee_id)},
+        )
+
+    def add_labels(self, conversation_id: int | str, labels: list[str]) -> dict:
+        return self._request(
+            "POST",
+            f"/conversations/{conversation_id}/labels",
+            json={"labels": labels},
+        )
+
+    def get_conversation(self, conversation_id: int | str) -> dict:
+        data = self._request("GET", f"/conversations/{conversation_id}")
+        if isinstance(data, dict) and isinstance(data.get("payload"), dict):
+            return data["payload"]
+        return data if isinstance(data, dict) else {}
+
+    def get_messages(self, conversation_id: int | str) -> list[dict]:
+        data = self._request("GET", f"/conversations/{conversation_id}/messages")
+        payload = data.get("payload") if isinstance(data, dict) else None
+        if payload is None and isinstance(data, list):
+            payload = data
+        return payload or []
+
+    def conversation_history(self, conversation_id: int | str, limit: int = 10) -> list[dict]:
+        """把最近的会话消息转成 OpenAI messages 的 user/assistant 形式。"""
+        messages = self.get_messages(conversation_id)
+        try:
+            messages = sorted(messages, key=lambda item: item.get("created_at") or 0)
+        except Exception:  # noqa: BLE001 - created_at 异常时保持原顺序
+            pass
+
+        history: list[dict] = []
+        for message in messages:
+            if message.get("private"):
+                continue
+            raw_type = str(message.get("message_type"))
+            if raw_type in ("1", "outgoing"):
+                role = "assistant"
+            elif raw_type in ("0", "incoming"):
+                role = "user"
+            else:
+                continue
+            content = str(message.get("content") or "").strip()
+            if content:
+                history.append({"role": role, "content": content})
+        return history[-limit:] if limit else history
+
+    def ping(self) -> tuple[bool, str]:
+        """管理后台「测试 Chatwoot 连接」使用。"""
+        try:
+            data = self._request("GET", "")
+            name = ""
+            if isinstance(data, dict):
+                name = str(data.get("name") or (data.get("account") or {}).get("name") or "")
+            return True, f"连接成功，账号：{name or self.account_id}"
+        except ChatwootError as exc:
+            return False, str(exc)
