@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS inquiries (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     date            TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
+    inbox_id        TEXT DEFAULT '',
+    inbox_name      TEXT DEFAULT '',
     contact_id      TEXT,
     phone           TEXT,
     country_code    TEXT,
@@ -49,6 +51,8 @@ CREATE INDEX IF NOT EXISTS idx_inquiries_status ON inquiries (status);
 CREATE TABLE IF NOT EXISTS handoff_logs (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_id TEXT,
+    inbox_id        TEXT DEFAULT '',
+    inbox_name      TEXT DEFAULT '',
     contact_id      TEXT,
     phone           TEXT,
     country         TEXT,
@@ -118,18 +122,29 @@ def _db_path():
 
 
 @contextmanager
-def _connect() -> Iterator[sqlite3.Connection]:
+def _connect(write: bool = True) -> Iterator[sqlite3.Connection]:
     path = _db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=15)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
     try:
         yield conn
-        conn.commit()
+        if write:
+            conn.commit()
     finally:
         conn.close()
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """兼容旧版数据库：自动补齐 inbox_id / inbox_name 列及索引。"""
+    for table in ("inquiries", "handoff_logs"):
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if "inbox_id" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN inbox_id TEXT DEFAULT ''")
+        if "inbox_name" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN inbox_name TEXT DEFAULT ''")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_inbox ON inquiries (inbox_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_handoff_inbox ON handoff_logs (inbox_id)")
 
 
 def init_db(force: bool = False) -> None:
@@ -137,8 +152,11 @@ def init_db(force: bool = False) -> None:
     with _LOCK:
         if _SCHEMA_READY and not force:
             return
-        with _connect() as conn:
+        with _connect(write=True) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(SCHEMA)
+            _migrate_schema(conn)
         _SCHEMA_READY = True
 
 
@@ -178,10 +196,16 @@ def detect_country(phone: str | None) -> tuple[str, str]:
 
 
 def detect_intent(text: str | None) -> str:
+    """识别询盘意图；纯 ASCII 关键词按单词边界匹配，避免 management 命中 agent、oversized 命中 size。"""
     lowered = str(text or "").lower()
     for intent, keywords in INTENT_RULES:
-        if any(keyword in lowered for keyword in keywords):
-            return intent
+        for keyword in keywords:
+            word = keyword.lower()
+            if word.isascii():
+                if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", lowered):
+                    return intent
+            elif word in lowered:
+                return intent
     return "其他咨询"
 
 
@@ -201,8 +225,10 @@ def touch_inquiry(
     text: str = "",
     ai_replied: bool = True,
     date_str: str | None = None,
+    inbox_id: str = "",
+    inbox_name: str = "",
 ) -> None:
-    """记录一次客户消息（含 AI 是否回复），同一会话同一天累加计数。"""
+    """记录一次客户消息（含来源 WhatsApp 收件箱与 AI 是否回复），同一会话同一天累加计数。"""
     _ensure_db()
     conv = str(conversation_id)
     day = date_str or today_str()
@@ -210,25 +236,29 @@ def touch_inquiry(
     country_code, country = detect_country(normalized)
     now = _now()
     increment = 1 if ai_replied else 0
+    inb_id = str(inbox_id or "").strip()
+    inb_name = str(inbox_name or "").strip()
     with _LOCK, _connect() as conn:
         conn.execute(
             """
             INSERT INTO inquiries (
-                date, conversation_id, contact_id, phone, country_code, country, customer_name,
+                date, conversation_id, inbox_id, inbox_name, contact_id, phone, country_code, country, customer_name,
                 first_message, ai_reply_count, message_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             ON CONFLICT (conversation_id, date) DO UPDATE SET
                 updated_at = excluded.updated_at,
                 ai_reply_count = inquiries.ai_reply_count + ?,
                 message_count = inquiries.message_count + 1,
+                inbox_id = COALESCE(NULLIF(excluded.inbox_id, ''), inquiries.inbox_id),
+                inbox_name = COALESCE(NULLIF(excluded.inbox_name, ''), inquiries.inbox_name),
                 phone = COALESCE(NULLIF(excluded.phone, ''), inquiries.phone),
-                country = COALESCE(NULLIF(excluded.country, ''), inquiries.country),
+                country = COALESCE(NULLIF(NULLIF(excluded.country, ''), '未知'), inquiries.country),
                 country_code = COALESCE(NULLIF(excluded.country_code, ''), inquiries.country_code),
                 customer_name = COALESCE(NULLIF(excluded.customer_name, ''), inquiries.customer_name),
                 first_message = COALESCE(inquiries.first_message, excluded.first_message)
             """,
             (
-                day, conv, str(contact_id or ""), normalized, country_code, country,
+                day, conv, inb_id, inb_name, str(contact_id or ""), normalized, country_code, country,
                 str(customer_name or ""), make_summary(text), increment, now, now,
                 increment,
             ),
@@ -251,7 +281,13 @@ def update_inquiry_summary(conversation_id: str, summary: str = "", intent: str 
         )
 
 
-def mark_handoff(conversation_id: str, reason: str, note: str = "") -> None:
+def mark_handoff(
+    conversation_id: str,
+    reason: str,
+    note: str = "",
+    inbox_id: str = "",
+    inbox_name: str = "",
+) -> None:
     """标记会话转人工：更新当天询盘状态并写入转人工日志。"""
     _ensure_db()
     conv = str(conversation_id)
@@ -259,7 +295,8 @@ def mark_handoff(conversation_id: str, reason: str, note: str = "") -> None:
     now = _now()
     with _LOCK, _connect() as conn:
         row = conn.execute(
-            "SELECT contact_id, phone, country FROM inquiries WHERE conversation_id = ? ORDER BY date DESC LIMIT 1",
+            "SELECT contact_id, phone, country, inbox_id, inbox_name "
+            "FROM inquiries WHERE conversation_id = ? ORDER BY date DESC LIMIT 1",
             (conv,),
         ).fetchone()
         conn.execute(
@@ -268,10 +305,12 @@ def mark_handoff(conversation_id: str, reason: str, note: str = "") -> None:
             (reason, now, conv, day),
         )
         conn.execute(
-            "INSERT INTO handoff_logs (conversation_id, contact_id, phone, country, reason, note, date, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO handoff_logs (conversation_id, inbox_id, inbox_name, contact_id, phone, country, reason, note, date, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 conv,
+                str(inbox_id or (row["inbox_id"] if row else "") or ""),
+                str(inbox_name or (row["inbox_name"] if row else "") or ""),
                 row["contact_id"] if row else "",
                 row["phone"] if row else "",
                 row["country"] if row else "",
@@ -305,7 +344,7 @@ def set_conversation_mode(conversation_id: str, mode: str, reason: str = "") -> 
 
 def get_conversation_mode(conversation_id: str) -> str | None:
     _ensure_db()
-    with _LOCK, _connect() as conn:
+    with _LOCK, _connect(write=False) as conn:
         row = conn.execute(
             "SELECT mode FROM conversation_state WHERE conversation_id = ?",
             (str(conversation_id),),
@@ -322,12 +361,55 @@ def reset_conversation_mode(conversation_id: str) -> None:
 # --------------------------------------------------------------------------- #
 # 查询与统计
 # --------------------------------------------------------------------------- #
+def format_inbox_label(inbox_id: str | None, inbox_name: str | None) -> str:
+    name = str(inbox_name or "").strip()
+    iid = str(inbox_id or "").strip()
+    if name and iid:
+        return f"{name} (#{iid})"
+    if name:
+        return name
+    if iid:
+        return f"Inbox #{iid}"
+    return "未标记账号"
+
+
+def _inbox_clause(inbox_id: str | None) -> tuple[str, list[Any]]:
+    if inbox_id and inbox_id != "全部":
+        return " AND COALESCE(inbox_id, '') = ?", [str(inbox_id)]
+    return "", []
+
+
+def list_known_inboxes() -> list[dict]:
+    """列出库中已出现过的全部 WhatsApp 收件箱（用于后台筛选下拉）。"""
+    _ensure_db()
+    with _LOCK, _connect(write=False) as conn:
+        rows = conn.execute(
+            """
+            SELECT COALESCE(inbox_id, '') AS inbox_id,
+                   MAX(COALESCE(inbox_name, '')) AS inbox_name
+              FROM inquiries
+             GROUP BY COALESCE(inbox_id, '')
+             ORDER BY inbox_name, inbox_id
+            """
+        ).fetchall()
+    return [
+        {
+            "inbox_id": row["inbox_id"],
+            "inbox_name": row["inbox_name"],
+            "label": format_inbox_label(row["inbox_id"], row["inbox_name"]),
+        }
+        for row in rows
+        if row["inbox_id"] or row["inbox_name"]
+    ]
+
+
 def get_inquiries(
     start_date: str | None = None,
     end_date: str | None = None,
     status: str | None = None,
     keyword: str = "",
     limit: int = 2000,
+    inbox_id: str | None = None,
 ) -> list[dict]:
     _ensure_db()
     clauses: list[str] = []
@@ -341,85 +423,144 @@ def get_inquiries(
     if status and status != "全部":
         clauses.append("status = ?")
         params.append(status)
+    if inbox_id and inbox_id != "全部":
+        clauses.append("COALESCE(inbox_id, '') = ?")
+        params.append(str(inbox_id))
     if keyword:
-        clauses.append("(phone LIKE ? OR customer_name LIKE ? OR first_message LIKE ? OR summary LIKE ?)")
+        clauses.append("(phone LIKE ? OR customer_name LIKE ? OR first_message LIKE ? OR summary LIKE ? OR inbox_name LIKE ?)")
         like = f"%{keyword}%"
-        params.extend([like, like, like, like])
+        params.extend([like, like, like, like, like])
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(int(limit))
-    with _LOCK, _connect() as conn:
+    with _LOCK, _connect(write=False) as conn:
         rows = conn.execute(
             f"SELECT * FROM inquiries {where} ORDER BY date DESC, updated_at DESC LIMIT ?",
             params,
         ).fetchall()
-    return [dict(row) for row in rows]
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["inbox_label"] = format_inbox_label(item.get("inbox_id"), item.get("inbox_name"))
+        result.append(item)
+    return result
 
 
-def get_daily_stats(start_date: str, end_date: str) -> list[dict]:
+def get_daily_stats(start_date: str, end_date: str, inbox_id: str | None = None) -> list[dict]:
     _ensure_db()
-    with _LOCK, _connect() as conn:
+    extra_sql, extra_params = _inbox_clause(inbox_id)
+    with _LOCK, _connect(write=False) as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT date,
                    COUNT(*) AS inquiries,
                    COALESCE(SUM(ai_reply_count), 0) AS ai_replies,
                    COALESCE(SUM(CASE WHEN status = 'handoff' THEN 1 ELSE 0 END), 0) AS handoffs
               FROM inquiries
-             WHERE date BETWEEN ? AND ?
+             WHERE date BETWEEN ? AND ?{extra_sql}
              GROUP BY date
              ORDER BY date
             """,
-            (start_date, end_date),
+            [start_date, end_date, *extra_params],
         ).fetchall()
     return [dict(row) for row in rows]
 
 
-def get_country_stats(start_date: str, end_date: str, limit: int = 10) -> list[dict]:
+def get_country_stats(start_date: str, end_date: str, limit: int = 10, inbox_id: str | None = None) -> list[dict]:
     _ensure_db()
-    with _LOCK, _connect() as conn:
+    extra_sql, extra_params = _inbox_clause(inbox_id)
+    with _LOCK, _connect(write=False) as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT COALESCE(NULLIF(country, ''), '未知') AS country,
                    COUNT(*) AS inquiries,
                    COALESCE(SUM(CASE WHEN status = 'handoff' THEN 1 ELSE 0 END), 0) AS handoffs
               FROM inquiries
-             WHERE date BETWEEN ? AND ?
+             WHERE date BETWEEN ? AND ?{extra_sql}
              GROUP BY country
              ORDER BY inquiries DESC
              LIMIT ?
             """,
-            (start_date, end_date, int(limit)),
+            [start_date, end_date, *extra_params, int(limit)],
         ).fetchall()
     return [dict(row) for row in rows]
 
 
-def get_totals(start_date: str, end_date: str) -> dict:
+def get_inbox_stats(start_date: str, end_date: str) -> list[dict]:
+    """按 WhatsApp 账号/收件箱汇总询盘、AI 回复与转人工情况。"""
     _ensure_db()
-    with _LOCK, _connect() as conn:
-        row = conn.execute(
+    with _LOCK, _connect(write=False) as conn:
+        rows = conn.execute(
             """
+            SELECT COALESCE(inbox_id, '') AS inbox_id,
+                   MAX(COALESCE(inbox_name, '')) AS inbox_name,
+                   COUNT(*) AS inquiries,
+                   COALESCE(SUM(ai_reply_count), 0) AS ai_replies,
+                   COALESCE(SUM(CASE WHEN status = 'handoff' THEN 1 ELSE 0 END), 0) AS handoffs
+              FROM inquiries
+             WHERE date BETWEEN ? AND ?
+             GROUP BY COALESCE(inbox_id, '')
+             ORDER BY inquiries DESC, inbox_name, inbox_id
+            """,
+            (start_date, end_date),
+        ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["inbox_label"] = format_inbox_label(item.get("inbox_id"), item.get("inbox_name"))
+        result.append(item)
+    return result
+
+
+def get_totals(start_date: str, end_date: str, inbox_id: str | None = None) -> dict:
+    _ensure_db()
+    extra_sql, extra_params = _inbox_clause(inbox_id)
+    with _LOCK, _connect(write=False) as conn:
+        row = conn.execute(
+            f"""
             SELECT COUNT(*) AS inquiries,
                    COALESCE(SUM(ai_reply_count), 0) AS ai_replies,
                    COALESCE(SUM(CASE WHEN status = 'handoff' THEN 1 ELSE 0 END), 0) AS handoffs,
                    COALESCE(SUM(message_count), 0) AS messages,
-                   COUNT(DISTINCT COALESCE(NULLIF(country, ''), '未知')) AS countries
+                   COUNT(DISTINCT COALESCE(NULLIF(country, ''), '未知')) AS countries,
+                   COUNT(DISTINCT COALESCE(NULLIF(inbox_id, ''), '')) AS raw_inboxes,
+                   SUM(CASE WHEN COALESCE(inbox_id, '') != '' THEN 1 ELSE 0 END) AS tagged_rows
               FROM inquiries
-             WHERE date BETWEEN ? AND ?
+             WHERE date BETWEEN ? AND ?{extra_sql}
             """,
-            (start_date, end_date),
+            [start_date, end_date, *extra_params],
         ).fetchone()
     data = dict(row) if row else {}
     inquiries = int(data.get("inquiries") or 0)
     handoffs = int(data.get("handoffs") or 0)
+    raw_inboxes = int(data.pop("raw_inboxes", 0) or 0)
+    tagged_rows = int(data.pop("tagged_rows", 0) or 0)
+    # 若存在未标记账号的历史行，不将其算作额外一个 WhatsApp 号
+    if tagged_rows and tagged_rows < inquiries:
+        data["inboxes"] = max(0, raw_inboxes - 1)
+    elif tagged_rows == 0:
+        data["inboxes"] = 0
+    else:
+        data["inboxes"] = raw_inboxes
     data["handoff_rate"] = round(handoffs / inquiries, 4) if inquiries else 0.0
     return data
 
 
-def get_handoff_logs(start_date: str, end_date: str, limit: int = 1000) -> list[dict]:
+def get_handoff_logs(
+    start_date: str,
+    end_date: str,
+    limit: int = 1000,
+    inbox_id: str | None = None,
+) -> list[dict]:
     _ensure_db()
-    with _LOCK, _connect() as conn:
+    extra_sql, extra_params = _inbox_clause(inbox_id)
+    with _LOCK, _connect(write=False) as conn:
         rows = conn.execute(
-            "SELECT * FROM handoff_logs WHERE date BETWEEN ? AND ? ORDER BY created_at DESC LIMIT ?",
-            (start_date, end_date, int(limit)),
+            f"SELECT * FROM handoff_logs WHERE date BETWEEN ? AND ?{extra_sql} ORDER BY created_at DESC LIMIT ?",
+            [start_date, end_date, *extra_params, int(limit)],
         ).fetchall()
-    return [dict(row) for row in rows]
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["inbox_label"] = format_inbox_label(item.get("inbox_id"), item.get("inbox_name"))
+        result.append(item)
+    return result

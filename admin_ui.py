@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import time
 from datetime import date, timedelta
@@ -43,7 +44,14 @@ st.set_page_config(page_title="外贸 WhatsApp AI 客服后台", layout="wide")
 ensure_data_dirs()
 init_db()
 
-BACKEND_HEALTH_URL = "http://127.0.0.1:8000/health"
+BACKEND_PORT = os.getenv("BACKEND_PORT", "8000")
+BACKEND_HEALTH_URL = f"http://127.0.0.1:{BACKEND_PORT}/health"
+
+STATUS_LABELS = {
+    "全部": "全部",
+    "ai": "AI自动",
+    "handoff": "已转人工",
+}
 
 INQUIRY_COLUMNS = {
     "date": "日期",
@@ -100,6 +108,11 @@ def _excel_bytes(sheets: dict[str, pd.DataFrame]) -> bytes:
     return buffer.getvalue()
 
 
+def _pick(mapping: dict, key: str, default: Any) -> Any:
+    value = mapping.get(key)
+    return default if value is None else value
+
+
 def _init_form_state(cfg: dict, prompt: dict) -> None:
     llm = cfg.get("llm") or {}
     rag = cfg.get("rag") or {}
@@ -110,31 +123,31 @@ def _init_form_state(cfg: dict, prompt: dict) -> None:
         "p_system": prompt.get("system_prompt") or "",
         "p_fallback": prompt.get("fallback_reply") or "",
         "p_handoff": prompt.get("handoff_message") or "",
-        "llm_provider": str(llm.get("provider") or "deepseek"),
-        "llm_base_url": str(llm.get("base_url") or ""),
-        "llm_api_key": str(llm.get("api_key") or ""),
-        "llm_model": str(llm.get("model") or ""),
-        "llm_temperature": float(llm.get("temperature") or 0.3),
-        "llm_max_tokens": int(llm.get("max_tokens") or 800),
-        "llm_timeout": int(llm.get("timeout") or 60),
-        "llm_history": int(llm.get("history_messages") or 8),
-        "rag_threshold": float(rag.get("similarity_threshold") or 0.35),
-        "rag_top_k": int(rag.get("top_k") or 4),
-        "rag_chunk_size": int(rag.get("chunk_size") or 800),
-        "rag_chunk_overlap": int(rag.get("chunk_overlap") or 120),
-        "b_auto_reply": bool(behavior.get("enable_auto_reply", True)),
-        "b_use_history": bool(behavior.get("use_history", True)),
-        "b_auto_handoff": bool(behavior.get("auto_handoff_on_no_knowledge", True)),
-        "b_handoff_note": bool(behavior.get("send_handoff_note", True)),
+        "llm_provider": str(_pick(llm, "provider", "deepseek")),
+        "llm_base_url": str(_pick(llm, "base_url", "")),
+        "llm_api_key": str(_pick(llm, "api_key", "")),
+        "llm_model": str(_pick(llm, "model", "")),
+        "llm_temperature": float(_pick(llm, "temperature", 0.3)),
+        "llm_max_tokens": int(_pick(llm, "max_tokens", 800)),
+        "llm_timeout": int(_pick(llm, "timeout", 60)),
+        "llm_history": int(_pick(llm, "history_messages", 8)),
+        "rag_threshold": float(_pick(rag, "similarity_threshold", 0.35)),
+        "rag_top_k": int(_pick(rag, "top_k", 6)),
+        "rag_chunk_size": int(_pick(rag, "chunk_size", 800)),
+        "rag_chunk_overlap": int(_pick(rag, "chunk_overlap", 120)),
+        "b_auto_reply": bool(_pick(behavior, "enable_auto_reply", True)),
+        "b_use_history": bool(_pick(behavior, "use_history", True)),
+        "b_auto_handoff": bool(_pick(behavior, "auto_handoff_on_no_knowledge", True)),
+        "b_handoff_note": bool(_pick(behavior, "send_handoff_note", True)),
         "b_keywords": "\n".join(behavior.get("handoff_keywords") or []),
-        "d_window": float(debounce.get("window_seconds") or 4.0),
-        "d_max_wait": float(debounce.get("max_wait_seconds") or 15.0),
-        "cw_base_url": str(chatwoot.get("base_url") or ""),
-        "cw_token": str(chatwoot.get("api_access_token") or ""),
-        "cw_account_id": int(chatwoot.get("account_id") or 1),
-        "cw_secret": str(chatwoot.get("webhook_secret") or ""),
-        "cw_assignee": str(chatwoot.get("human_assignee_id") or ""),
-        "cw_label": str(chatwoot.get("handoff_label") or ""),
+        "d_window": float(_pick(debounce, "window_seconds", 4.0)),
+        "d_max_wait": float(_pick(debounce, "max_wait_seconds", 15.0)),
+        "cw_base_url": str(_pick(chatwoot, "base_url", "")),
+        "cw_token": str(_pick(chatwoot, "api_access_token", "")),
+        "cw_account_id": int(_pick(chatwoot, "account_id", 1)),
+        "cw_secret": str(_pick(chatwoot, "webhook_secret", "")),
+        "cw_assignee": "" if chatwoot.get("human_assignee_id") is None else str(chatwoot.get("human_assignee_id")),
+        "cw_label": str(_pick(chatwoot, "handoff_label", "")),
     }
     for key, value in defaults.items():
         _default(key, value)
@@ -156,9 +169,13 @@ def render_sidebar(cfg: dict) -> None:
         try:
             response = requests.get(BACKEND_HEALTH_URL, timeout=3)
             data = response.json()
+            chunks_val = data.get("kb_chunks")
+            chunks_label = "待加载" if chunks_val is None else str(chunks_val)
             st.sidebar.success(
-                f"后端在线 · 模型 {(data.get('llm_model') or '-')} · 切片 {data.get('kb_chunks', 0)}"
+                f"后端在线 · 模型 {(data.get('llm_model') or '-')} · 切片 {chunks_label}"
             )
+            if data.get("kb_error"):
+                st.sidebar.warning(f"向量库异常：{data['kb_error']}")
         except Exception as exc:  # noqa: BLE001 - 展示层
             st.sidebar.error(f"后端未启动或不可达：{exc}")
 
@@ -219,13 +236,16 @@ def tab_knowledge(cfg: dict) -> None:
         for index, file in enumerate(files, 1):
             safe_name = re.sub(r"[^\w\u4e00-\u9fff.\-]+", "_", file.name)
             target = upload_dir / f"{int(time.time())}_{safe_name}"
+            old_paths = kb.get_source_paths(file.name)
             target.write_bytes(file.getbuffer())
             try:
                 info = kb.ingest_file(target, source_name=file.name)
+                kb.cleanup_superseded_uploads(old_paths, target)
                 results.append({
                     "文件": file.name, "状态": "成功", "切片数": info["chunks"], "字数": info["chars"], "说明": "",
                 })
             except Exception as exc:  # noqa: BLE001 - 单文件失败继续处理
+                target.unlink(missing_ok=True)
                 results.append({
                     "文件": file.name, "状态": "失败", "切片数": 0, "字数": 0, "说明": str(exc),
                 })
@@ -258,15 +278,15 @@ def tab_knowledge(cfg: dict) -> None:
         col_a, col_b, col_c = st.columns([2.5, 1, 1.2])
         target = col_a.selectbox("选择要删除的知识源", [item["source"] for item in sources])
         if col_b.button("删除该知识源", width="stretch"):
-            removed = kb.delete_source(target)
-            st.success(f"已删除「{target}」的 {removed} 个切片。")
+            removed = kb.delete_source(target, remove_file=True)
+            st.success(f"已删除「{target}」的 {removed} 个切片（并清理不再引用的上传文件）。")
             st.rerun()
         if col_c.button("重新解析全部知识库", width="stretch"):
             with st.spinner("正在使用结构化解析器重建知识库索引…"):
                 rebuilt = kb.reingest_all()
             st.dataframe(pd.DataFrame(rebuilt), width="stretch", hide_index=True)
             ok_cnt = sum(1 for r in rebuilt if r["status"] == "成功")
-            st.success(f"重建完成：成功 {ok_cnt} / {len(rebuilt)} 个文件。")
+            st.success(f"重建完成：成功 {ok_cnt} / {len(rebuilt)} 个文件（若修改了解析代码，请先重启后台）。")
 
     with st.expander("危险操作：清空整个知识库"):
         confirmed = st.checkbox("我确认清空全部向量数据（不可恢复）")
@@ -290,9 +310,9 @@ def tab_search(cfg: dict) -> None:
         height=90,
     )
     col1, col2 = st.columns(2)
-    top_k = col1.slider("Top K", 1, 20, int(rag.get("top_k") or 6))
+    top_k = col1.slider("Top K", 1, 20, int(_pick(rag, "top_k", 6)))
     threshold = col2.slider(
-        "相似度阈值", 0.0, 1.0, float(rag.get("similarity_threshold") or 0.35), 0.01
+        "相似度阈值", 0.0, 1.0, float(_pick(rag, "similarity_threshold", 0.35)), 0.01
     )
 
     if st.button("开始检索", type="primary"):
@@ -439,19 +459,22 @@ def tab_config(cfg: dict, prompt: dict) -> None:
 
     col_a, col_b = st.columns([1, 1])
     if col_a.button("保存模型配置", type="primary"):
-        update_config({
-            "llm": {
-                "provider": st.session_state["llm_provider"],
-                "base_url": st.session_state["llm_base_url"].strip(),
-                "api_key": st.session_state["llm_api_key"].strip(),
-                "model": st.session_state["llm_model"].strip(),
-                "temperature": float(st.session_state["llm_temperature"]),
-                "max_tokens": int(st.session_state["llm_max_tokens"]),
-                "timeout": int(st.session_state["llm_timeout"]),
-                "history_messages": int(st.session_state["llm_history"]),
-            }
-        })
-        st.success("模型配置已保存，后端下一条消息即生效。")
+        try:
+            update_config({
+                "llm": {
+                    "provider": st.session_state["llm_provider"],
+                    "base_url": st.session_state["llm_base_url"].strip(),
+                    "api_key": st.session_state["llm_api_key"].strip(),
+                    "model": st.session_state["llm_model"].strip(),
+                    "temperature": float(st.session_state["llm_temperature"]),
+                    "max_tokens": int(st.session_state["llm_max_tokens"]),
+                    "timeout": int(st.session_state["llm_timeout"]),
+                    "history_messages": int(st.session_state["llm_history"]),
+                }
+            })
+            st.success("模型配置已保存，后端下一条消息即生效。")
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"保存失败：{exc}")
 
     if col_b.button("测试大模型连接"):
         test_cfg = load_config()
@@ -501,27 +524,32 @@ def tab_config(cfg: dict, prompt: dict) -> None:
         keywords = [line.strip() for line in st.session_state["b_keywords"].splitlines() if line.strip()]
         if int(st.session_state["rag_chunk_overlap"]) >= int(st.session_state["rag_chunk_size"]):
             st.error("切片重叠必须小于切片长度。")
+        elif float(st.session_state["d_max_wait"]) < float(st.session_state["d_window"]):
+            st.error("最长等待时间必须大于或等于防抖窗口。")
         else:
-            update_config({
-                "rag": {
-                    "similarity_threshold": float(st.session_state["rag_threshold"]),
-                    "top_k": int(st.session_state["rag_top_k"]),
-                    "chunk_size": int(st.session_state["rag_chunk_size"]),
-                    "chunk_overlap": int(st.session_state["rag_chunk_overlap"]),
-                },
-                "debounce": {
-                    "window_seconds": float(st.session_state["d_window"]),
-                    "max_wait_seconds": float(st.session_state["d_max_wait"]),
-                },
-                "behavior": {
-                    "enable_auto_reply": bool(st.session_state["b_auto_reply"]),
-                    "use_history": bool(st.session_state["b_use_history"]),
-                    "auto_handoff_on_no_knowledge": bool(st.session_state["b_auto_handoff"]),
-                    "send_handoff_note": bool(st.session_state["b_handoff_note"]),
-                    "handoff_keywords": keywords,
-                },
-            })
-            st.success("已保存。切片长度变更后，请重新上传文档以重新切片入库。")
+            try:
+                update_config({
+                    "rag": {
+                        "similarity_threshold": float(st.session_state["rag_threshold"]),
+                        "top_k": int(st.session_state["rag_top_k"]),
+                        "chunk_size": int(st.session_state["rag_chunk_size"]),
+                        "chunk_overlap": int(st.session_state["rag_chunk_overlap"]),
+                    },
+                    "debounce": {
+                        "window_seconds": float(st.session_state["d_window"]),
+                        "max_wait_seconds": float(st.session_state["d_max_wait"]),
+                    },
+                    "behavior": {
+                        "enable_auto_reply": bool(st.session_state["b_auto_reply"]),
+                        "use_history": bool(st.session_state["b_use_history"]),
+                        "auto_handoff_on_no_knowledge": bool(st.session_state["b_auto_handoff"]),
+                        "send_handoff_note": bool(st.session_state["b_handoff_note"]),
+                        "handoff_keywords": keywords,
+                    },
+                })
+                st.success("已保存。切片长度变更后，请重新上传文档以重新切片入库。")
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"保存失败：{exc}")
 
     st.divider()
 
@@ -540,17 +568,23 @@ def tab_config(cfg: dict, prompt: dict) -> None:
     col_a, col_b = st.columns([1, 1])
     if col_a.button("保存 Chatwoot 配置", type="primary"):
         assignee = st.session_state["cw_assignee"].strip()
-        update_config({
-            "chatwoot": {
-                "base_url": st.session_state["cw_base_url"].strip(),
-                "api_access_token": st.session_state["cw_token"].strip(),
-                "account_id": int(st.session_state["cw_account_id"]),
-                "webhook_secret": st.session_state["cw_secret"].strip(),
-                "human_assignee_id": int(assignee) if assignee.isdigit() else None,
-                "handoff_label": st.session_state["cw_label"].strip(),
-            }
-        })
-        st.success("Chatwoot 配置已保存。")
+        if assignee and not assignee.isdigit():
+            st.error("转人工指定客服 ID 必须是纯数字（留空表示不指定）。")
+        else:
+            try:
+                update_config({
+                    "chatwoot": {
+                        "base_url": st.session_state["cw_base_url"].strip(),
+                        "api_access_token": st.session_state["cw_token"].strip(),
+                        "account_id": int(st.session_state["cw_account_id"]),
+                        "webhook_secret": st.session_state["cw_secret"].strip(),
+                        "human_assignee_id": int(assignee) if assignee else None,
+                        "handoff_label": st.session_state["cw_label"].strip(),
+                    }
+                })
+                st.success("Chatwoot 配置已保存。")
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"保存失败：{exc}")
     if col_b.button("测试 Chatwoot 连接"):
         test_cfg = load_config()
         test_cfg.setdefault("chatwoot", {}).update({
@@ -577,6 +611,9 @@ def tab_dashboard() -> None:
     col3.button("刷新数据", width="stretch")
 
     start_str, end_str = str(start), str(end)
+    if start > end:
+        st.warning("开始日期不能晚于结束日期，请重新选择。")
+        return
     totals = get_totals(start_str, end_str)
 
     m1, m2, m3, m4, m5 = st.columns(5)
@@ -610,7 +647,12 @@ def tab_dashboard() -> None:
     st.divider()
     st.subheader("询盘明细与导出")
     filter_col1, filter_col2 = st.columns([1, 2])
-    status_filter = filter_col1.selectbox("状态筛选", ["全部", "ai", "handoff"], key="dash_status")
+    status_filter = filter_col1.selectbox(
+        "状态筛选",
+        ["全部", "ai", "handoff"],
+        format_func=lambda val: STATUS_LABELS.get(val, val),
+        key="dash_status",
+    )
     keyword = filter_col2.text_input("搜索（号码 / 客户名 / 消息内容）", key="dash_keyword")
 
     rows = get_inquiries(start_str, end_str, status=status_filter, keyword=keyword)
@@ -621,6 +663,8 @@ def tab_dashboard() -> None:
         st.info("该时间段暂无询盘记录。")
     else:
         display = inquiries.rename(columns=INQUIRY_COLUMNS)
+        if "状态" in display.columns:
+            display["状态"] = display["状态"].map(lambda val: STATUS_LABELS.get(str(val), val))
         ordered = [name for name in INQUIRY_COLUMNS.values() if name in display.columns]
         display = display[ordered]
         st.dataframe(display, width="stretch", hide_index=True)
@@ -657,7 +701,7 @@ def main() -> None:
     st.title("外贸 WhatsApp AI 客服管理后台")
     st.caption(
         f"向量库与询盘库位于 `{get_paths(cfg)['data_dir']}` · "
-        "后端 Webhook：`http://<服务器IP>:8000/webhook/chatwoot`"
+        f"后端 Webhook：`http://<服务器IP>:{BACKEND_PORT}/webhook/chatwoot`"
     )
 
     _init_form_state(cfg, prompt)

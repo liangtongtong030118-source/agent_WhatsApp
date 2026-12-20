@@ -1,5 +1,6 @@
 services:
   rails:
+    # 生产环境建议锁定具体版本标签（如 chatwoot/chatwoot:v3.x.x），避免 pull 时意外跨大版本升级
     image: chatwoot/chatwoot:latest
     env_file: .env
     volumes:
@@ -9,6 +10,7 @@ services:
       - postgres
       - redis
     ports:
+      # 如仅通过本机隧道对外访问，可改为 "127.0.0.1:3000:3000" 避免局域网暴露
       - "3000:3000"
     environment:
       - NODE_ENV=production
@@ -18,6 +20,7 @@ services:
     command: ["bundle", "exec", "rails", "s", "-p", "3000", "-b", "0.0.0.0"]
 
   sidekiq:
+    # 与 rails 保持同一版本标签
     image: chatwoot/chatwoot:latest
     env_file: .env
     volumes:

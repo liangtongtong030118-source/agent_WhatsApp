@@ -10,9 +10,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -30,6 +32,7 @@ from core.db_logger import (
     init_db,
     make_summary,
     mark_handoff,
+    normalize_phone,
     set_conversation_mode,
     touch_inquiry,
     update_inquiry_summary,
@@ -45,6 +48,8 @@ logger = logging.getLogger("whatsapp.backend")
 
 _KB: KBEngine | None = None
 _KB_LOCK = threading.Lock()
+_CONV_LOCKS: dict[str, threading.Lock] = {}
+_CONV_LOCKS_GUARD = threading.Lock()
 
 
 def get_kb() -> KBEngine:
@@ -54,6 +59,17 @@ def get_kb() -> KBEngine:
         if _KB is None:
             _KB = KBEngine()
         return _KB
+
+
+def _get_conv_lock(conversation_id: str) -> threading.Lock:
+    """同一会话串行处理，避免上一批还在调大模型时下一批并发抢跑或重复转人工。"""
+    key = str(conversation_id)
+    with _CONV_LOCKS_GUARD:
+        lock = _CONV_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CONV_LOCKS[key] = lock
+        return lock
 
 
 # --------------------------------------------------------------------------- #
@@ -67,14 +83,6 @@ def _normalize_message_type(value: Any) -> str:
     if text in ("1", "outgoing"):
         return "outgoing"
     return text
-
-
-def _clean_phone(raw: Any) -> str:
-    text = str(raw or "").split("@")[0].strip()
-    digits = re.sub(r"\D", "", text)
-    if not digits:
-        return ""
-    return ("+" + digits) if text.startswith("+") else digits
 
 
 def _extract_assignee(conversation: dict | None) -> dict:
@@ -92,6 +100,66 @@ def _extract_assignee(conversation: dict | None) -> dict:
     if assignee_type in ("agent_bot", "agentbot", "bot"):
         return {}
     return candidate
+
+
+def _was_unassigned(payload: dict) -> bool:
+    """检测 Chatwoot conversation_updated 事件是否由人工主动取消分配。"""
+    changed = payload.get("changed_attributes")
+    if not isinstance(changed, list):
+        return False
+    for entry in changed:
+        if isinstance(entry, dict) and "assignee_id" in entry:
+            change = entry["assignee_id"]
+            if isinstance(change, dict) and change.get("previous_value") and not change.get("current_value"):
+                return True
+    return False
+
+
+def _describe_attachments(attachments: Any) -> str:
+    if not isinstance(attachments, list) or not attachments:
+        return ""
+    type_map = {
+        "image": "图片",
+        "audio": "语音/音频",
+        "video": "视频",
+        "file": "文件/文档",
+        "location": "位置",
+        "fallback": "附件",
+        "contact": "联系人名片",
+        "share": "分享内容",
+        "ig_reel": "短视频",
+    }
+    labels: list[str] = []
+    for item in attachments:
+        if not isinstance(item, dict):
+            continue
+        raw = str(item.get("file_type") or "file").lower()
+        labels.append(type_map.get(raw, raw))
+    return "、".join(dict.fromkeys(labels)) if labels else "附件"
+
+
+def _verify_webhook_secret(request: Request, raw_body: bytes, secret: str) -> bool:
+    """兼容 Chatwoot 原生 HMAC 签名与自定义 Header / Query Secret。"""
+    # 1) Chatwoot 原生签名：X-Chatwoot-Signature + X-Chatwoot-Timestamp
+    signature = request.headers.get("x-chatwoot-signature")
+    timestamp = request.headers.get("x-chatwoot-timestamp")
+    if signature and timestamp:
+        signed_payload = timestamp.encode("utf-8") + b"." + raw_body
+        expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+        supplied_sig = signature.strip()
+        if supplied_sig.lower().startswith("sha256="):
+            supplied_sig = supplied_sig[7:].strip()
+        if hmac.compare_digest(supplied_sig.lower(), expected.lower()):
+            return True
+
+    # 2) 自定义 Header 或 URL query ?secret=
+    supplied = (
+        request.headers.get("x-webhook-secret")
+        or request.query_params.get("secret")
+        or request.headers.get("x-chatwoot-secret")
+        or ""
+    )
+    return bool(supplied) and hmac.compare_digest(str(supplied), secret)
 
 
 def _conversation_status(conversation: dict | None) -> str:
@@ -145,6 +213,7 @@ def _is_small_talk(text: str, patterns: list[str]) -> bool:
 _SEEN_LOCK = asyncio.Lock()
 _SEEN_MESSAGES: dict[str, float] = {}
 _SEEN_TTL = 600
+_SEEN_MAX_SIZE = 10000
 
 
 async def _is_duplicate(message_id: Any) -> bool:
@@ -158,6 +227,11 @@ async def _is_duplicate(message_id: Any) -> bool:
                 _SEEN_MESSAGES.pop(existing, None)
         if key in _SEEN_MESSAGES:
             return True
+        if len(_SEEN_MESSAGES) >= _SEEN_MAX_SIZE:
+            # 超出上限时清理最早的一批记录，防止内存无限增长
+            oldest = sorted(_SEEN_MESSAGES.items(), key=lambda kv: kv[1])[: _SEEN_MAX_SIZE // 5]
+            for old_key, _ in oldest:
+                _SEEN_MESSAGES.pop(old_key, None)
         _SEEN_MESSAGES[key] = now
         return False
 
@@ -329,7 +403,13 @@ def _do_handoff(
 
 
 def process_batch(conversation_id: str, batch: list[dict]) -> None:
-    """处理聚合后的一批客户消息（在独立线程中执行，避免阻塞事件循环）。"""
+    """处理聚合后的一批客户消息（同一会话加锁串行，在独立线程中执行）。"""
+    lock = _get_conv_lock(conversation_id)
+    with lock:
+        _process_batch_locked(conversation_id, batch)
+
+
+def _process_batch_locked(conversation_id: str, batch: list[dict]) -> None:
     cfg = load_config()
     prompt_cfg = load_prompt()
     behavior = cfg.get("behavior") or {}
@@ -350,10 +430,17 @@ def process_batch(conversation_id: str, batch: list[dict]) -> None:
     user_text = "\n".join(
         str(item.get("content") or "").strip() for item in batch if str(item.get("content") or "").strip()
     )
-    if not user_text:
+    all_attachments = [
+        att
+        for item in batch
+        for att in (item.get("attachments") if isinstance(item.get("attachments"), list) else [])
+    ]
+    attachment_desc = _describe_attachments(all_attachments)
+
+    if not user_text and not attachment_desc:
         return
 
-    phone = _clean_phone(
+    phone = normalize_phone(
         contact.get("phone_number")
         or sender.get("phone_number")
         or contact.get("identifier")
@@ -361,107 +448,164 @@ def process_batch(conversation_id: str, batch: list[dict]) -> None:
     )
     customer_name = str(contact.get("name") or sender.get("name") or "")
     contact_id = str(sender.get("id") or contact.get("id") or "")
-    logger.info("[处理] conv=%s phone=%s 消息数=%s", conversation_id, phone or "-", len(batch))
+    logger.info(
+        "[处理] conv=%s phone=%s 消息数=%s 附件=%s",
+        conversation_id, phone or "-", len(batch), attachment_desc or "无",
+    )
 
-    client = ChatwootClient(cfg)
-    kb = get_kb()
+    with ChatwootClient(cfg) as client:
+        # 纯图片/语音/文档消息：直接礼貌转人工，避免已读不回
+        if not user_text and attachment_desc:
+            if _agent_took_over(client, conversation_id):
+                logger.warning("[防抢话] 人工已接管，跳过附件转人工 | conv=%s", conversation_id)
+                return
+            _do_handoff(
+                client, cfg, prompt_cfg, conversation_id, contact_id, phone, customer_name,
+                f"[客户发送了附件：{attachment_desc}]",
+                f"客户发送了非文本消息（{attachment_desc}），需人工查看",
+            )
+            return
 
-    # 1) 多轮历史（去掉当前防抖批次的尾部 user 消息，并剔除历史里的兜底/转人工话术，避免模型照抄）
-    history: list[dict] = []
-    if behavior.get("use_history", True):
-        try:
-            keep_n = int((cfg.get("llm") or {}).get("history_messages") or 8)
-            history = client.conversation_history(conversation_id, limit=max(10, keep_n + len(batch) + 4))
-            batch_contents = {str(item.get("content") or "").strip() for item in batch}
-            removed = 0
-            while history and history[-1]["role"] == "user" and removed < len(batch):
-                if history[-1]["content"].strip() in batch_contents or removed == 0:
-                    history.pop()
-                    removed += 1
-                else:
-                    break
-        except ChatwootError as exc:
-            logger.warning("获取会话历史失败：%s", exc)
+        kb = get_kb()
 
-        canned = [
-            str(prompt_cfg.get("fallback_reply") or "").strip()[:40],
-            str(prompt_cfg.get("handoff_message") or "").strip()[:40],
-        ]
-        canned = [item for item in canned if item]
-        if canned:
-            history = [
-                item for item in history
-                if not (item.get("role") == "assistant" and any(text in item.get("content", "") for text in canned))
+        # 1) 多轮历史（优先按消息 ID 精准剔除当前防抖批次，并过滤历史里的兜底/转人工话术避免模型照抄）
+        history: list[dict] = []
+        if behavior.get("use_history", True):
+            try:
+                keep_n = int((cfg.get("llm") or {}).get("history_messages") or 8)
+                batch_ids = {str(item.get("id")) for item in batch if item.get("id") is not None}
+                history = client.conversation_history(
+                    conversation_id,
+                    limit=max(10, keep_n + len(batch) + 4),
+                    exclude_ids=batch_ids,
+                )
+                # 兜底：若某些消息缺 id，仅在尾部内容完全匹配当前批次时才剔除
+                if len(batch_ids) < len(batch):
+                    batch_contents = {str(item.get("content") or "").strip() for item in batch if str(item.get("content") or "").strip()}
+                    removed = 0
+                    while history and history[-1]["role"] == "user" and removed < len(batch):
+                        if history[-1]["content"].strip() in batch_contents:
+                            history.pop()
+                            removed += 1
+                        else:
+                            break
+            except ChatwootError as exc:
+                logger.warning("获取会话历史失败：%s", exc)
+
+            canned = [
+                str(prompt_cfg.get("fallback_reply") or "").strip()[:40],
+                str(prompt_cfg.get("handoff_message") or "").strip()[:40],
             ]
+            canned = [item for item in canned if item]
+            if canned:
+                history = [
+                    item for item in history
+                    if not (item.get("role") == "assistant" and any(text in item.get("content", "") for text in canned))
+                ]
 
-    # 2) 人工关键词
-    keyword = _match_handoff_keyword(user_text, behavior.get("handoff_keywords") or [])
+        # 2) 人工关键词
+        keyword = _match_handoff_keyword(user_text, behavior.get("handoff_keywords") or [])
 
-    # 3) RAG 检索
-    hits: list[dict] = []
-    try:
-        rag = cfg.get("rag") or {}
-        hits = kb.search(
-            user_text,
-            top_k=int(rag.get("top_k") or 4),
-            threshold=float(rag.get("similarity_threshold") or 0.0),
-        )
-    except Exception:  # noqa: BLE001 - 知识库异常时降级为无上下文回答
-        logger.exception("知识库检索失败，本次降级为无资料回答")
+        # 3) RAG 检索
+        hits: list[dict] = []
+        kb_failed = False
+        kb_error_msg = ""
+        try:
+            rag = cfg.get("rag") or {}
+            raw_threshold = rag.get("similarity_threshold")
+            hits = kb.search(
+                user_text,
+                top_k=int(rag.get("top_k") or 6),
+                threshold=float(0.0 if raw_threshold is None else raw_threshold),
+            )
+        except Exception as exc:  # noqa: BLE001
+            kb_failed = True
+            kb_error_msg = str(exc)[:160]
+            logger.exception("知识库检索失败")
 
-    small_talk = _is_small_talk(user_text, behavior.get("small_talk_patterns") or [])
+        small_talk = _is_small_talk(user_text, behavior.get("small_talk_patterns") or [])
 
-    handoff_reason = ""
-    if keyword:
-        handoff_reason = f"命中人工关键词：{keyword}"
-    elif not hits and not small_talk and behavior.get("auto_handoff_on_no_knowledge", True):
-        handoff_reason = "知识库未命中，无法自动回答"
+        handoff_reason = ""
+        if keyword:
+            handoff_reason = f"命中人工关键词：{keyword}"
+        elif kb_failed and behavior.get("auto_handoff_on_no_knowledge", True):
+            handoff_reason = f"知识库检索异常，已转人工核实（{kb_error_msg or '未知错误'}）"
+        elif not hits and not small_talk and behavior.get("auto_handoff_on_no_knowledge", True):
+            handoff_reason = "知识库未命中，无法自动回答"
 
-    if handoff_reason:
-        _do_handoff(
-            client, cfg, prompt_cfg, conversation_id, contact_id, phone, customer_name, user_text, handoff_reason
-        )
-        return
+        if handoff_reason:
+            if _agent_took_over(client, conversation_id):
+                logger.warning("[防抢话] 人工已接管，跳过转人工话术 | conv=%s", conversation_id)
+                return
+            _do_handoff(
+                client, cfg, prompt_cfg, conversation_id, contact_id, phone, customer_name, user_text, handoff_reason
+            )
+            return
 
-    # 4) 生成回复
-    context = kb.build_context(hits)
-    try:
-        result = LLMClient(cfg).generate_reply(
-            question=user_text, context=context, history=history, prompt=prompt_cfg
-        )
-        reply = str(result.get("reply") or "").strip()
-    except LLMError as exc:
-        logger.error("大模型调用失败：%s", exc)
-        reply = ""
-    if not reply:
-        reply = str(prompt_cfg.get("fallback_reply") or "").strip() or "抱歉，我们稍后回复您。"
+        # 4) 生成回复（若同批包含附件，明确提示模型无法查看附件内容，避免臆测）
+        context = kb.build_context(hits)
+        question_for_llm = user_text
+        if attachment_desc:
+            question_for_llm = (
+                f"{user_text}\n\n"
+                f"（系统提示：客户同时发送了【{attachment_desc}】，你无法直接查看附件内容。"
+                "请先回答文字问题，并礼貌说明已收到附件，如需确认附件细节将安排同事跟进。）"
+            )
 
-    # 5) 发送前再次确认无人接管
-    if _agent_took_over(client, conversation_id):
-        logger.warning("[防抢话] 人工已接管，丢弃本次自动回复 | conv=%s", conversation_id)
-        return
+        used_fallback = False
+        llm_error_msg = ""
+        try:
+            result = LLMClient(cfg).generate_reply(
+                question=question_for_llm, context=context, history=history, prompt=prompt_cfg
+            )
+            reply = str(result.get("reply") or "").strip()
+        except LLMError as exc:
+            logger.error("大模型调用失败：%s", exc)
+            reply = ""
+            llm_error_msg = str(exc)[:180]
+        if not reply:
+            used_fallback = True
+            reply = str(prompt_cfg.get("fallback_reply") or "").strip() or "抱歉，我们稍后回复您。"
 
-    try:
-        client.send_message(conversation_id, reply)
-        logger.info("[已回复] conv=%s 命中%s条资料 | %s", conversation_id, len(hits), make_summary(reply, 80))
-    except ChatwootError as exc:
-        logger.error("发送回复失败：%s", exc)
-        return
+        # 5) 发送前再次确认无人接管
+        if _agent_took_over(client, conversation_id):
+            logger.warning("[防抢话] 人工已接管，丢弃本次自动回复 | conv=%s", conversation_id)
+            return
 
-    try:
-        touch_inquiry(
-            conversation_id=conversation_id,
-            contact_id=contact_id,
-            phone=phone,
-            customer_name=customer_name,
-            text=user_text,
-            ai_replied=True,
-        )
-        update_inquiry_summary(
-            conversation_id, summary=make_summary(user_text), intent=detect_intent(user_text)
-        )
-    except Exception:  # noqa: BLE001 - 落库失败不影响回复
-        logger.exception("写入询盘记录失败")
+        try:
+            client.send_message(conversation_id, reply)
+            if used_fallback:
+                logger.warning("[兜底回复] conv=%s 大模型失败，已发送兜底话术", conversation_id)
+            else:
+                logger.info("[已回复] conv=%s 命中%s条资料 | %s", conversation_id, len(hits), make_summary(reply, 80))
+        except ChatwootError as exc:
+            logger.error("发送回复失败：%s", exc)
+            return
+
+        if used_fallback and behavior.get("send_handoff_note", True):
+            try:
+                client.send_message(
+                    conversation_id,
+                    f"[AI 异常] 大模型调用失败，已向客户发送兜底话术，请同事跟进。\n错误信息：{llm_error_msg or '返回为空'}",
+                    private=True,
+                )
+            except ChatwootError as exc:
+                logger.warning("发送兜底异常备注失败：%s", exc)
+
+        try:
+            touch_inquiry(
+                conversation_id=conversation_id,
+                contact_id=contact_id,
+                phone=phone,
+                customer_name=customer_name,
+                text=user_text if not attachment_desc else f"{user_text} [附件:{attachment_desc}]",
+                ai_replied=not used_fallback,
+            )
+            update_inquiry_summary(
+                conversation_id, summary=make_summary(user_text), intent=detect_intent(user_text)
+            )
+        except Exception:  # noqa: BLE001 - 落库失败不影响回复
+            logger.exception("写入询盘记录失败")
 
 
 # --------------------------------------------------------------------------- #
@@ -494,21 +638,25 @@ app = FastAPI(title="WhatsApp AI 客服后端", version="1.0.0", lifespan=lifesp
 @app.get("/", response_class=HTMLResponse)
 async def index() -> str:
     """后端没有可视化界面，这里给出各端口的入口，避免误以为服务挂了。"""
-    return """
+    cfg = load_config()
+    admin_port = os.getenv("ADMIN_PORT", "8501")
+    backend_port = os.getenv("BACKEND_PORT", "8000")
+    chatwoot_url = str((cfg.get("chatwoot") or {}).get("base_url") or "http://localhost:3000")
+    return f"""
     <!doctype html>
     <html lang="zh-CN"><head><meta charset="utf-8"><title>WhatsApp AI 客服后端</title>
-    <style>body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;max-width:760px;margin:56px auto;padding:0 20px;color:#1f2328;line-height:1.7}
-    code{background:#f3f4f6;padding:2px 6px;border-radius:4px}h1{font-size:22px}li{margin:6px 0}
-    a{color:#0b6bcb;text-decoration:none}a:hover{text-decoration:underline}</style></head>
+    <style>body{{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;max-width:760px;margin:56px auto;padding:0 20px;color:#1f2328;line-height:1.7}}
+    code{{background:#f3f4f6;padding:2px 6px;border-radius:4px}}h1{{font-size:22px}}li{{margin:6px 0}}
+    a{{color:#0b6bcb;text-decoration:none}}a:hover{{text-decoration:underline}}</style></head>
     <body>
       <h1>WhatsApp AI 客服后端（运行中）</h1>
       <p>本端口只提供 API，没有可视化界面。以下入口都在同一台机器上：</p>
       <ul>
-        <li>管理后台（知识库 / Prompt / 询盘看板）：<a href="http://127.0.0.1:8501" target="_blank">http://127.0.0.1:8501</a></li>
-        <li>Chatwoot 客服系统：<a href="http://localhost:3000" target="_blank">http://localhost:3000</a></li>
+        <li>管理后台（知识库 / Prompt / 询盘看板）：<a href="http://127.0.0.1:{admin_port}" target="_blank">http://127.0.0.1:{admin_port}</a></li>
+        <li>Chatwoot 客服系统：<a href="{chatwoot_url}" target="_blank">{chatwoot_url}</a></li>
         <li>接口文档（Swagger）：<a href="/docs" target="_blank">/docs</a></li>
         <li>健康检查：<a href="/health" target="_blank">/health</a></li>
-        <li>Chatwoot 回调地址：<code>http://host.docker.internal:8000/webhook/chatwoot</code></li>
+        <li>Chatwoot 回调地址：<code>http://host.docker.internal:{backend_port}/webhook/chatwoot</code></li>
       </ul>
     </body></html>
     """
@@ -516,18 +664,22 @@ async def index() -> str:
 
 @app.get("/health")
 async def health() -> dict:
+    """轻量健康检查：不阻塞事件循环，也不在首次探活时强行加载向量库。"""
     cfg = load_config()
-    try:
-        initialised = get_kb() is not None
-    except Exception:  # noqa: BLE001 - 未初始化时不影响健康检查
-        initialised = False
-    stats = await asyncio.to_thread(lambda: get_kb().stats()) if initialised else {}
+    kb_ready = _KB is not None
+    stats: dict[str, Any] = {}
+    if kb_ready:
+        try:
+            stats = await asyncio.to_thread(lambda: _KB.stats() if _KB is not None else {})
+        except Exception as exc:  # noqa: BLE001
+            stats = {"error": str(exc)}
     return {
         "status": "ok",
         "llm_model": (cfg.get("llm") or {}).get("model"),
         "similarity_threshold": (cfg.get("rag") or {}).get("similarity_threshold"),
-        "kb_chunks": stats.get("chunks", 0),
-        "kb_sources": stats.get("sources", 0),
+        "kb_ready": kb_ready,
+        "kb_chunks": stats.get("chunks") if kb_ready else None,
+        "kb_sources": stats.get("sources") if kb_ready else None,
         "kb_error": stats.get("error"),
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -536,18 +688,11 @@ async def health() -> dict:
 @app.post("/webhook/chatwoot")
 async def chatwoot_webhook(request: Request) -> JSONResponse:
     cfg = load_config()
-    secret = str((cfg.get("chatwoot") or {}).get("webhook_secret") or "").strip()
-    if secret:
-        supplied = (
-            request.headers.get("x-webhook-secret")
-            or request.query_params.get("secret")
-            or request.headers.get("x-chatwoot-secret")
-            or ""
-        )
-        if not hmac.compare_digest(str(supplied), secret):
-            raise HTTPException(status_code=401, detail="invalid webhook secret")
-
     raw = await request.body()
+    secret = str((cfg.get("chatwoot") or {}).get("webhook_secret") or "").strip()
+    if secret and not _verify_webhook_secret(request, raw, secret):
+        raise HTTPException(status_code=401, detail="invalid webhook secret")
+
     try:
         payload = json.loads(raw.decode("utf-8") or "{}")
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -555,7 +700,7 @@ async def chatwoot_webhook(request: Request) -> JSONResponse:
 
     event = str(payload.get("event") or "")
 
-    # 会话状态变更：人工接管 / 关闭后恢复 AI
+    # 会话状态变更：人工接管 / 取消分配 / 关闭后恢复 AI
     if event in {"conversation_updated", "conversation_opened", "conversation_resolved", "conversation_status_changed"}:
         conversation = payload.get("conversation") or payload.get("payload") or {}
         conversation_id = str(conversation.get("id") or payload.get("conversation_id") or "")
@@ -567,6 +712,8 @@ async def chatwoot_webhook(request: Request) -> JSONResponse:
                 set_conversation_mode(
                     conversation_id, "human", f"会话分配给 {assignee.get('name') or assignee.get('id')}"
                 )
+            elif event == "conversation_updated" and _was_unassigned(payload):
+                set_conversation_mode(conversation_id, "ai", "人工取消分配，恢复 AI")
         return JSONResponse({"status": "ignored", "reason": "conversation_event"})
 
     if event != "message_created":
@@ -583,7 +730,8 @@ async def chatwoot_webhook(request: Request) -> JSONResponse:
         return JSONResponse({"status": "ignored", "reason": "sender_not_contact"})
 
     content = str(payload.get("content") or "").strip()
-    if not content:
+    attachments = payload.get("attachments") if isinstance(payload.get("attachments"), list) else []
+    if not content and not attachments:
         return JSONResponse({"status": "ignored", "reason": "empty_content"})
 
     if await _is_duplicate(payload.get("id")):

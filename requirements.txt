@@ -11,8 +11,10 @@ pydantic>=2.6.0
 openai>=1.30.0
 requests>=2.31.0
 
-# --- 文档解析与切片（markitdown 保留表格结构）---
+# --- 文档解析与切片（pdfplumber/xlrd 结构化保留表格，markitdown 兜底）---
 markitdown[all]>=0.1.0
+pdfplumber>=0.11.0
+xlrd>=2.0.1
 langchain-text-splitters>=0.2.0
 
 # --- 本地向量库与 Embedding ---

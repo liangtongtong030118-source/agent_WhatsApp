@@ -41,7 +41,8 @@ class ChatwootClient:
                     total=2,
                     backoff_factor=0.5,
                     status_forcelist=(429, 500, 502, 503, 504),
-                    allowed_methods=frozenset(["GET", "POST", "PATCH", "DELETE"]),
+                    # 仅对幂等方法自动重试，避免 send_message (POST) 在代理超时/502 时重复发送 WhatsApp 消息
+                    allowed_methods=frozenset(["GET", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"]),
                 )
                 adapter = HTTPAdapter(max_retries=retry)
             except Exception:  # noqa: BLE001 - 无 urllib3 重试模块时降级
@@ -50,6 +51,19 @@ class ChatwootClient:
             session.mount("https://", adapter)
             self._session_obj = session
         return self._session_obj
+
+    def close(self) -> None:
+        if self._session_obj is not None:
+            try:
+                self._session_obj.close()
+            finally:
+                self._session_obj = None
+
+    def __enter__(self) -> ChatwootClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         if not self.base_url:
@@ -124,6 +138,20 @@ class ChatwootClient:
             return data["payload"]
         return data if isinstance(data, dict) else {}
 
+    def list_inboxes(self) -> list[dict]:
+        """获取当前 Account 下全部收件箱（可同时接入多个 WhatsApp 号）。"""
+        data = self._request("GET", "/inboxes")
+        payload = data.get("payload") if isinstance(data, dict) else None
+        if payload is None and isinstance(data, list):
+            payload = data
+        return payload or []
+
+    def get_inbox(self, inbox_id: int | str) -> dict:
+        data = self._request("GET", f"/inboxes/{inbox_id}")
+        if isinstance(data, dict) and isinstance(data.get("payload"), dict):
+            return data["payload"]
+        return data if isinstance(data, dict) else {}
+
     def get_messages(self, conversation_id: int | str) -> list[dict]:
         data = self._request("GET", f"/conversations/{conversation_id}/messages")
         payload = data.get("payload") if isinstance(data, dict) else None
@@ -131,17 +159,47 @@ class ChatwootClient:
             payload = data
         return payload or []
 
-    def conversation_history(self, conversation_id: int | str, limit: int = 10) -> list[dict]:
+    @staticmethod
+    def _created_at_sort_key(item: dict) -> float:
+        value = item.get("created_at")
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip()
+            try:
+                return float(text)
+            except ValueError:
+                try:
+                    from datetime import datetime
+
+                    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    return 0.0
+        return 0.0
+
+    def conversation_history(
+        self,
+        conversation_id: int | str,
+        limit: int = 10,
+        exclude_ids: set[str] | None = None,
+    ) -> list[dict]:
         """把最近的会话消息转成 OpenAI messages 的 user/assistant 形式。"""
         messages = self.get_messages(conversation_id)
         try:
-            messages = sorted(messages, key=lambda item: item.get("created_at") or 0)
-        except Exception:  # noqa: BLE001 - created_at 异常时保持原顺序
+            messages = sorted(
+                messages,
+                key=lambda item: (self._created_at_sort_key(item), int(item.get("id") or 0) if str(item.get("id") or "").isdigit() else 0),
+            )
+        except Exception:  # noqa: BLE001 - 异常时保持原顺序
             pass
 
+        skip_ids = {str(mid) for mid in (exclude_ids or set()) if mid is not None and str(mid) != ""}
         history: list[dict] = []
         for message in messages:
             if message.get("private"):
+                continue
+            mid = message.get("id")
+            if mid is not None and str(mid) in skip_ids:
                 continue
             raw_type = str(message.get("message_type"))
             if raw_type in ("1", "outgoing"):

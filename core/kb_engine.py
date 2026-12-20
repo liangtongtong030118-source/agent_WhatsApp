@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import re
 import threading
@@ -21,6 +22,8 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from .config_manager import get_paths, load_config
+
+logger = logging.getLogger("whatsapp.kb")
 
 
 class KBError(RuntimeError):
@@ -92,20 +95,49 @@ _CROSS_LINGUAL_ANCHORS: dict[str, tuple[str, ...]] = {
     "glass": ("玻璃", "glas"),
     "bending": ("弯弧", "弯弧机"),
     "cutting": ("切割", "切割机"),
+    # 俄语 / 法语 / 葡萄牙语 / 阿语常用外贸锚点
+    "цена": ("price", "usd", "价格", "报价"),
+    "мощность": ("power", "kw", "功率", "电机"),
+    "напряжение": ("voltage", "380v", "220v", "电压"),
+    "размер": ("tamanho", "mm", "外形尺寸", "尺寸"),
+    "размеры": ("tamanho", "mm", "外形尺寸", "尺寸"),
+    "вес": ("weight", "peso", "kg", "重量"),
+    "характеристики": ("config", "参数", "配置", "规格"),
+    "станок": ("machine", "锯", "机"),
+    "пила": ("saw", "锯", "双头锯"),
+    "puissance": ("power", "kw", "功率"),
+    "tension": ("voltage", "380v", "220v", "电压"),
+    "poids": ("weight", "peso", "kg", "重量"),
+    "dimensions": ("tamanho", "mm", "外形尺寸", "尺寸"),
+    "scie": ("saw", "锯", "双头锯"),
+    "potência": ("power", "kw", "功率"),
+    "tensão": ("voltage", "380v", "220v", "电压"),
+    "dimensões": ("tamanho", "mm", "外形尺寸", "尺寸"),
+    "serra": ("saw", "锯", "双头锯"),
+    "سعر": ("price", "usd", "价格", "报价"),
+    "السعر": ("price", "usd", "价格", "报价"),
+    "قوة": ("power", "kw", "功率"),
+    "جهد": ("voltage", "380v", "220v", "电压"),
+    "وزن": ("weight", "peso", "kg", "重量"),
+    "مواصفات": ("config", "参数", "配置", "规格"),
+    "منشار": ("saw", "锯", "双头锯"),
 }
 
 _STOP_TOKENS = {
     "the", "a", "an", "is", "are", "was", "were", "of", "for", "to", "in", "on", "at", "and", "or",
-    "with", "what", "how", "much", "your", "you", "can", "do", "does", "this", "that", "from", "de",
-    "la", "el", "en", "y", "por", "para", "que", "como", "cual", "cuanto", "hola", "hi", "hello",
-    "der", "die", "das", "und", "wie", "ist", "ein", "eine", "für", "mit", "von", "zu", "请", "问",
-    "的", "了", "吗", "呢", "是", "有", "和", "与", "在", "一下", "多少", "什么",
+    "with", "what", "how", "much", "your", "you", "can", "do", "does", "this", "that", "from",
+    "it", "my", "me", "we", "us", "he", "be", "am", "pm", "no", "id",
+    "de", "la", "el", "en", "y", "por", "para", "que", "como", "cual", "cuanto", "hola", "hi", "hello",
+    "es", "un", "una", "los", "las", "del", "con", "sin", "se", "si", "sí",
+    "le", "les", "des", "une", "et", "ou",
+    "der", "die", "das", "und", "wie", "ist", "ein", "eine", "für", "mit", "von", "zu",
+    "请", "问", "的", "了", "吗", "呢", "是", "有", "和", "与", "在", "一下", "多少", "什么",
 }
 
 _ARABIC_PRESENTATION_RE = re.compile(r"[\uFB50-\uFDFF\uFE70-\uFEFF]")
 _ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
 _LTR_RUN_RE = re.compile(r"[A-Za-z0-9]+(?:[.*:/+\-][A-Za-z0-9]+)*")
-_NON_ARABIC_SCRIPT_RE = re.compile(r"[\u0900-\u097F\u10A0-\u10FF\u0600-\u06FF]")  # Devanagari / Georgian / Arabic
+_OTHER_SCRIPT_RE = re.compile(r"[\u0900-\u097F\u10A0-\u10FF\u0600-\u06FF]")  # Devanagari / Georgian / Arabic
 
 
 def get_embedder(model_name: str, device: str = "cpu") -> Any:
@@ -155,18 +187,34 @@ def _clean_pdf_cell(value: Any, fix_rtl: bool = False) -> str:
         return ""
     raw = str(value)
     has_presentation = bool(_ARABIC_PRESENTATION_RE.search(raw))
-    lines = []
-    for line in raw.splitlines():
-        line = re.sub(r"[ \t]+", " ", line).strip()
-        if not line:
-            continue
-        if fix_rtl or has_presentation:
-            line = _fix_visual_rtl_line(line)
-        lines.append(line)
-    # 去掉末尾残留的孤立单字母（部分 PDF 排版拆字产物）
-    while len(lines) > 1 and len(lines[-1]) == 1 and not lines[-1].isdigit():
-        lines.pop()
-    return "; ".join(lines)
+    raw_lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+    raw_lines = [line for line in raw_lines if line]
+    if not raw_lines:
+        return ""
+
+    is_rtl = fix_rtl or has_presentation
+    if is_rtl:
+        # 仅在 RTL 场景下剔除 PDF 边缘换行产生的孤立单字母行（如末尾残留的 ا / ر）
+        while len(raw_lines) > 1 and len(raw_lines[-1]) == 1 and not raw_lines[-1].isdigit():
+            raw_lines.pop()
+        lines = [_fix_visual_rtl_line(line) for line in raw_lines]
+        # 规格列通常是多行 "键: 值"（从上到下）；长句描述在部分阿语 PDF 中会被按从下到上提取（首行以句点开头）
+        is_kv_block = len(lines) >= 2 and sum(1 for ln in lines if ":" in ln or "：" in ln) >= max(2, len(lines) - 1)
+        if len(lines) >= 2 and not is_kv_block:
+            if raw_lines[0].startswith((".", "。")) or (len(raw_lines[-1]) <= 8 and not raw_lines[-1].startswith((".", "。"))):
+                lines.reverse()
+        return "; ".join(lines)
+
+    return "; ".join(raw_lines)
+
+
+def _normalize_header_cell(cell: str, idx: int) -> str:
+    col_clean = re.sub(r"\s+", " ", cell).strip()
+    if not col_clean:
+        return "序号" if idx == 0 else f"列{idx + 1}"
+    # 修复 PDF 窄列表头换行造成的断裂单词（如 "Quan; tity" -> "Quantity"）
+    col_clean = re.sub(r"([A-Za-z]{2,});\s+([a-z]{2,})", r"\1\2", col_clean)
+    return col_clean
 
 
 def _looks_like_header(cells: list[str]) -> bool:
@@ -203,14 +251,8 @@ def _format_table_records(
             continue
 
         if _looks_like_header(row):
-            # 补齐空白表头占位名（如第 0 列序号列）
-            normalized_headers: list[str] = []
-            for idx, col in enumerate(row):
-                col_clean = re.sub(r"\s+", " ", col).strip()
-                if not col_clean:
-                    col_clean = "序号" if idx == 0 else f"列{idx + 1}"
-                normalized_headers.append(col_clean)
-            headers = normalized_headers
+            # 补齐空白表头占位名（如第 0 列序号列），并拼接换行断裂的英文表头
+            headers = [_normalize_header_cell(col, idx) for idx, col in enumerate(row)]
             continue
 
         if headers is None:
@@ -257,6 +299,8 @@ def _detect_query_lang_hint(query: str) -> str:
         return "hi"
     if re.search(r"[\u10a0-\u10ff]", query):
         return "ka"
+    if re.search(r"[\u0400-\u04ff]", query):
+        return "ru"
     lowered = query.lower()
     if any(w in lowered for w in ("preis", "maschine", "doppelkopf", "wie ", "für ", "und ")):
         return "de"
@@ -265,7 +309,7 @@ def _detect_query_lang_hint(query: str) -> str:
 
 def _extract_query_features(query: str) -> dict[str, Any]:
     lowered = (query or "").lower()
-    raw_words = re.findall(r"[a-z0-9\u00c0-\u024f]+|[\u4e00-\u9fff]+|[\u0600-\u06ff]+", lowered)
+    raw_words = re.findall(r"[a-z0-9\u00c0-\u024f\u0400-\u04ff]+|[\u4e00-\u9fff]+|[\u0600-\u06ff]+", lowered)
 
     numbers: set[str] = set()
     keywords: set[str] = set()
@@ -305,19 +349,46 @@ def _extract_query_features(query: str) -> dict[str, Any]:
     }
 
 
+def _extract_doc_edition(source: str) -> str:
+    """从文件名提取报价期次（如 2026-07 / 2026-12），防止不同月份序号错位的条目被误合并。"""
+    m = re.search(r"(20\d{2}).{0,6}?(\d{1,2})月", source or "")
+    if m:
+        return f"{m.group(1)}-{int(m.group(2)):02d}"
+    m = re.search(r"(20\d{2})[-_/](\d{1,2})", source or "")
+    if m:
+        return f"{m.group(1)}-{int(m.group(2)):02d}"
+    return ""
+
+
+def _source_label_from(file_path: Path, source_name: str | None = None) -> str:
+    if source_name:
+        return Path(source_name).stem
+    return re.sub(r"^\d{8,}_", "", file_path.stem)
+
+
+def _strip_heading_source(header_line: str) -> str:
+    """剥离 '## [来源文件名] #序号 ' 前缀，避免文件名中的年份（如 2026）被误判为产品型号。"""
+    title = re.sub(r"^#{1,6}\s*\[[^\]]*\]\s*", "", header_line or "")
+    title = re.sub(r"^#\d+\s*", "", title)
+    return title.strip()
+
+
 def _chunk_item_key(doc: str, meta: dict) -> str:
-    """识别不同语种报价表中的同一条目（用于避免多语种重复报价刷屏）。"""
+    """识别同期次不同语种报价表中的同一条目（跨月份序号可能错位，因此必须带期次）。"""
     first_line = (doc or "").splitlines()[0] if doc else ""
+    title = _strip_heading_source(first_line)
     m = re.search(r"#(\d+)\b", first_line)
     src = str(meta.get("source") or "")
     is_spec = "配置" in src or "spec" in src.lower()
     kind = "spec" if is_spec else "quote"
+    edition = _extract_doc_edition(src)
     if m:
-        return f"{kind}:#{m.group(1)}"
-    # 按标题里的关键型号归并
-    nums = re.findall(r"\b\d{3,4}\b", first_line)
+        return f"{kind}:{edition}:#{m.group(1)}" if edition else f"{kind}:#{m.group(1)}"
+    # 按标题里的关键型号归并（已剥离文件名中的年份）
+    nums = re.findall(r"\b\d{3,4}\b", title)
     if nums:
-        return f"{kind}:model:{'-'.join(nums[:2])}"
+        prefix = f"{kind}:{edition}" if edition else kind
+        return f"{prefix}:model:{'-'.join(nums[:2])}"
     return f"{src}:{meta.get('chunk_index', '')}"
 
 
@@ -327,8 +398,11 @@ class KBEngine:
     def __init__(self, config: dict | None = None):
         self._config_override = config
         self._client: Any = None
+        self._client_dir: str = ""
         self._collection: Any = None
+        self._collection_name: str = ""
         self._embedder: Any = None
+        self._embedder_key: tuple[str, str] | None = None
         self._init_lock = threading.RLock()
 
     # ------------------------------------------------------------------ #
@@ -341,41 +415,59 @@ class KBEngine:
     @property
     def embedder(self) -> Any:
         with self._init_lock:
-            if self._embedder is None:
-                emb = self.config.get("embedding") or {}
-                self._embedder = get_embedder(
-                    str(emb.get("model_name") or "paraphrase-multilingual-MiniLM-L12-v2"),
-                    str(emb.get("device") or "cpu"),
-                )
+            emb = self.config.get("embedding") or {}
+            key = (
+                str(emb.get("model_name") or "paraphrase-multilingual-MiniLM-L12-v2"),
+                str(emb.get("device") or "cpu"),
+            )
+            if self._embedder is None or self._embedder_key != key:
+                self._embedder = get_embedder(key[0], key[1])
+                self._embedder_key = key
             return self._embedder
 
     @property
     def client(self) -> Any:
         with self._init_lock:
-            if self._client is None:
+            paths = get_paths(self.config)
+            chroma_dir = str(paths["chroma_dir"])
+            if self._client is None or self._client_dir != chroma_dir:
                 try:
                     import chromadb
                     from chromadb.config import Settings
                 except ImportError as exc:  # pragma: no cover - 依赖缺失
                     raise KBError("未安装 chromadb，请先执行 pip install -r requirements.txt") from exc
-                paths = get_paths(self.config)
                 paths["chroma_dir"].mkdir(parents=True, exist_ok=True)
                 self._client = chromadb.PersistentClient(
-                    path=str(paths["chroma_dir"]),
+                    path=chroma_dir,
                     settings=Settings(anonymized_telemetry=False, allow_reset=True),
                 )
+                self._client_dir = chroma_dir
+                self._collection = None
             return self._client
 
     @property
     def collection(self) -> Any:
         with self._init_lock:
-            if self._collection is None:
-                name = str((self.config.get("rag") or {}).get("collection_name") or "kb_documents")
-                self._collection = self.client.get_or_create_collection(
+            name = str((self.config.get("rag") or {}).get("collection_name") or "kb_documents")
+            # 先访问 self.client，确保路径变更时清空旧 collection 句柄
+            client = self.client
+            if self._collection is None or self._collection_name != name:
+                self._collection = client.get_or_create_collection(
                     name=name,
                     metadata={"hnsw:space": "cosine"},
                 )
+                self._collection_name = name
             return self._collection
+
+    def _invalidate_collection(self) -> None:
+        with self._init_lock:
+            self._collection = None
+            self._collection_name = ""
+
+    @staticmethod
+    def _is_stale_collection_error(exc: Exception) -> bool:
+        text = str(exc).lower()
+        return any(k in text for k in ("does not exist", "not found", "deleted", "no such collection"))
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
         emb = self.config.get("embedding") or {}
@@ -400,9 +492,10 @@ class KBEngine:
         return ""
 
     @staticmethod
-    def _parse_excel(file_path: Path) -> str:
+    def _parse_excel(file_path: Path, label: str | None = None) -> str:
         """解析 .xls / .xlsx，按产品行保留表头，避免合并单元格/NaN/截断丢失价格。"""
         suffix = file_path.suffix.lower()
+        base_label = label or _source_label_from(file_path)
         sections: list[str] = []
 
         if suffix == ".xls":
@@ -420,7 +513,7 @@ class KBEngine:
                         [_clean_cell(sh.cell_value(r, c)) for c in range(sh.ncols)]
                         for r in range(sh.nrows)
                     ]
-                    sheet_sections, _ = _format_table_records(rows, f"{file_path.stem}/{sheet_name}")
+                    sheet_sections, _ = _format_table_records(rows, f"{base_label}/{sheet_name}")
                     sections.extend(sheet_sections)
                 if sections:
                     return "\n\n".join(sections)
@@ -439,7 +532,7 @@ class KBEngine:
                             [_clean_cell(cell) for cell in row]
                             for row in ws.iter_rows(values_only=True)
                         ]
-                        sheet_sections, _ = _format_table_records(rows, f"{file_path.stem}/{sheet_name}")
+                        sheet_sections, _ = _format_table_records(rows, f"{base_label}/{sheet_name}")
                         sections.extend(sheet_sections)
                 finally:
                     wb.close()
@@ -449,13 +542,14 @@ class KBEngine:
         return ""
 
     @staticmethod
-    def _parse_pdf(file_path: Path) -> str:
+    def _parse_pdf(file_path: Path, label: str | None = None) -> str:
         """优先使用 pdfplumber 抽取跨页表格与正文，修复阿语视觉反转，保留完整产品行。"""
         try:
             import pdfplumber
         except ImportError:
             return ""
 
+        base_label = label or _source_label_from(file_path)
         sections: list[str] = []
         active_headers: list[str] | None = None
         is_arabic_doc = False
@@ -480,7 +574,7 @@ class KBEngine:
                                 cleaned_rows.append(cleaned)
 
                         page_sections, active_headers = _format_table_records(
-                            cleaned_rows, file_path.stem, active_headers=active_headers
+                            cleaned_rows, base_label, active_headers=active_headers
                         )
                         sections.extend(page_sections)
                 else:
@@ -490,20 +584,26 @@ class KBEngine:
                             is_arabic_doc = True
                         if is_arabic_doc:
                             text = "\n".join(_fix_visual_rtl_line(line) for line in text.splitlines())
-                        sections.append(f"## [{file_path.stem}] P.{page_idx}\n{text}")
+                        # 跳过仅含孤立尺寸/页码碎片（几乎无文字）的空白尾页，避免生成向量噪点
+                        alpha_chars = re.findall(r"[^\d\s*×xX.,:/+\-()\[\]{}|_#]", text)
+                        if len(alpha_chars) < 3:
+                            continue
+                        sections.append(f"## [{base_label}] P.{page_idx}\n{text}")
 
         return "\n\n".join(sections)
 
     @staticmethod
-    def _parse_docx(file_path: Path) -> str:
+    def _parse_docx(file_path: Path, label: str | None = None) -> str:
         """直接按文档顺序解析 DOCX 段落与配置表，把标题与紧随其后的参数表绑定为完整条目。"""
+        base_label = label or _source_label_from(file_path)
         ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
         try:
             with zipfile.ZipFile(str(file_path)) as zf:
                 if "word/document.xml" not in zf.namelist():
                     return ""
                 root = ET.fromstring(zf.read("word/document.xml"))
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("DOCX XML 解析失败（%s）：%s", file_path.name, exc)
             return ""
 
         body = root.find("w:body", ns)
@@ -531,7 +631,7 @@ class KBEngine:
                 if not txt:
                     continue
                 if pending_title:
-                    sections.append(f"## [{file_path.stem}] {pending_title}")
+                    sections.append(f"## [{base_label}] {pending_title}")
                 pending_title = txt
             elif tag == "tbl":
                 rows: list[list[str]] = []
@@ -542,14 +642,14 @@ class KBEngine:
                 if not rows:
                     continue
 
-                title = pending_title or f"{file_path.stem} 参数表"
+                title = pending_title or f"{base_label} 参数表"
                 pending_title = ""
 
                 # 判断是否为 4 列（或偶数对）键值对配置表，如 [外形尺寸, 6000*1500, 整机重量, 1200KG]
                 even_kv = all(len(r) in (2, 4, 6) for r in rows)
                 first_row_looks_kv = len(rows[0]) == 4 and bool(rows[0][0]) and bool(rows[0][1]) and not _looks_like_header(rows[0])
                 if even_kv and (len(rows[0]) == 2 or first_row_looks_kv):
-                    lines = [f"## [{file_path.stem}] {title}"]
+                    lines = [f"## [{base_label}] {title}"]
                     for r in rows:
                         for i in range(0, len(r), 2):
                             k = r[i] if i < len(r) else ""
@@ -560,21 +660,22 @@ class KBEngine:
                                 lines.append(f"- {k or v}")
                     sections.append("\n".join(lines))
                 else:
-                    tbl_sections, _ = _format_table_records(rows, f"{file_path.stem}/{title}")
+                    tbl_sections, _ = _format_table_records(rows, f"{base_label}/{title}")
                     if tbl_sections:
                         sections.extend(tbl_sections)
 
         if pending_title:
-            sections.append(f"## [{file_path.stem}] {pending_title}")
+            sections.append(f"## [{base_label}] {pending_title}")
 
         return "\n\n".join(sections)
 
-    def parse_document(self, path: str | Path) -> str:
-        """按文档类型选择最佳结构化解析器，失败时回退 MarkItDown / 纯文本。"""
+    def parse_document(self, path: str | Path, source_name: str | None = None) -> str:
+        """按文档类型选择最佳结构化解析器，失败时记录日志并回退 MarkItDown / 纯文本。"""
         file_path = Path(path)
         if not file_path.exists():
             raise KBError(f"文件不存在: {file_path}")
         suffix = file_path.suffix.lower()
+        label = _source_label_from(file_path, source_name)
 
         if suffix in {".txt", ".md", ".markdown", ".csv"}:
             text = self._read_plain(file_path)
@@ -583,27 +684,27 @@ class KBEngine:
 
         if suffix in {".xls", ".xlsx"}:
             try:
-                parsed = self._parse_excel(file_path)
+                parsed = self._parse_excel(file_path, label=label)
                 if parsed.strip():
                     return parsed
-            except Exception:  # noqa: BLE001 - 解析异常回退 MarkItDown
-                pass
+            except Exception as exc:  # noqa: BLE001 - 解析异常回退 MarkItDown
+                logger.warning("Excel 结构化解析失败，回退 MarkItDown（%s）：%s", file_path.name, exc)
 
         if suffix == ".pdf":
             try:
-                parsed = self._parse_pdf(file_path)
+                parsed = self._parse_pdf(file_path, label=label)
                 if parsed.strip():
                     return parsed
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("PDF 结构化解析失败，回退 MarkItDown（%s）：%s", file_path.name, exc)
 
         if suffix == ".docx":
             try:
-                parsed = self._parse_docx(file_path)
+                parsed = self._parse_docx(file_path, label=label)
                 if parsed.strip():
                     return parsed
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("DOCX 结构化解析失败，回退 MarkItDown（%s）：%s", file_path.name, exc)
 
         try:
             from markitdown import MarkItDown
@@ -665,7 +766,14 @@ class KBEngine:
             if len(section) <= atomic_limit and section.startswith("#"):
                 chunks.append(section)
             else:
-                chunks.extend(recursive.split_text(section))
+                parts = recursive.split_text(section)
+                if section.startswith("#") and len(parts) > 1:
+                    header_line = section.splitlines()[0].strip()
+                    parts = [
+                        part if part.startswith("#") else f"{header_line}\n{part}"
+                        for part in parts
+                    ]
+                chunks.extend(parts)
 
         cleaned = [chunk.strip() for chunk in chunks]
         return [chunk for chunk in cleaned if len(chunk) >= 10]
@@ -689,16 +797,17 @@ class KBEngine:
         if suffix not in SUPPORTED_SUFFIXES:
             raise KBError(f"不支持的文档类型：{suffix or path.name}（支持 {', '.join(sorted(SUPPORTED_SUFFIXES))}）")
 
-        text = self.parse_document(path)
+        final_source = source_name or path.name
+        text = self.parse_document(path, source_name=final_source)
         metadata = {
             "file_type": suffix.lstrip("."),
             "source_path": str(path),
             **(extra_metadata or {}),
         }
-        return self.ingest_text(text, source_name or path.name, metadata=metadata)
+        return self.ingest_text(text, final_source, metadata=metadata)
 
     def ingest_text(self, text: str, source: str, metadata: dict | None = None) -> dict:
-        """文本切片、向量化并写入 ChromaDB（先删除同名 source 保证幂等）。"""
+        """文本切片、向量化并安全覆盖写入 ChromaDB（先算向量并 upsert，再删多余旧切片）。"""
         clean = (text or "").strip()
         if len(clean) < 10:
             raise KBError(f"文本内容过短，无法入库：{source}")
@@ -707,8 +816,7 @@ class KBEngine:
         if not chunks:
             raise KBError(f"切片结果为空，请检查文档内容：{source}")
 
-        self.delete_source(source)
-
+        # 先计算向量，确保失败时不会把原有知识源清空
         vectors = self._embed(chunks)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         prefix = self._source_id(source)
@@ -736,6 +844,14 @@ class KBEngine:
                 documents=chunks[start:end],
                 metadatas=metas[start:end],
             )
+
+        # 仅删除新版本不再需要的旧切片 ID
+        new_id_set = set(ids)
+        existing = collection.get(where={"source": source}, include=[])
+        stale_ids = [eid for eid in (existing.get("ids") or []) if eid not in new_id_set]
+        if stale_ids:
+            collection.delete(ids=stale_ids)
+
         return {"source": source, "chunks": len(chunks), "chars": len(clean), "updated_at": now}
 
     def reingest_all(self) -> list[dict]:
@@ -774,10 +890,17 @@ class KBEngine:
     # 混合检索与重排
     # ------------------------------------------------------------------ #
     @staticmethod
+    def _term_matches(term: str, text_lower: str) -> bool:
+        if term.isascii() and len(term) <= 3 and term.isalpha():
+            return bool(re.search(rf"(?<![a-z]){re.escape(term)}(?![a-z])", text_lower))
+        return term in text_lower
+
+    @staticmethod
     def _lexical_score(doc: str, source: str, features: dict[str, Any]) -> tuple[float, float]:
         """计算文档与查询的词法/型号匹配增益及语种亲和微调。返回 (lex_boost, lang_adjust)。"""
         doc_lower = (doc or "").lower()
         header_line = doc_lower.splitlines()[0] if doc_lower else ""
+        header_title = _strip_heading_source(header_line)
         src_lower = (source or "").lower()
 
         numbers: set[str] = features["numbers"]
@@ -790,42 +913,45 @@ class KBEngine:
         # 1) 型号/数字精确匹配：外贸询盘最关键区分度（如 550 vs 450 vs 1250）
         if numbers:
             matched_nums = sum(1 for n in numbers if re.search(rf"(?<!\d){re.escape(n)}(?!\d)", doc_lower))
-            header_nums = sum(1 for n in numbers if re.search(rf"(?<!\d){re.escape(n)}(?!\d)", header_line))
+            header_nums = sum(1 for n in numbers if re.search(rf"(?<!\d){re.escape(n)}(?!\d)", header_title))
             if matched_nums > 0:
                 boost += 0.28 * (matched_nums / len(numbers))
                 if header_nums > 0:
                     boost += 0.22
             else:
-                # 查询明确包含型号数字，而候选标题出现了其他型号数字，则强降权避免串台
-                other_models = re.findall(r"\b\d{3,4}\b", header_line)
+                # 查询明确包含型号数字，而候选标题出现了其他型号数字，则强降权避免串台（已剥离文件名年份）
+                other_models = re.findall(r"\b\d{3,4}\b", header_title)
                 if other_models:
                     boost -= 0.25
 
-        # 2) 原词关键词命中（对数饱和）
+        # 2) 原词关键词命中（对数饱和，短 ASCII 词按字母边界匹配避免误撞子串）
         non_num_kw = [k for k in keywords if k not in numbers]
         if non_num_kw:
-            kw_hits = sum(1 for k in non_num_kw if k in doc_lower)
+            kw_hits = sum(1 for k in non_num_kw if KBEngine._term_matches(k, doc_lower))
             if kw_hits:
                 boost += min(0.28, 0.14 * math.log1p(kw_hits) / math.log1p(max(len(non_num_kw), 2)) * 2.2)
 
-        # 3) 跨语种同义锚点命中（帮助西/德/英询盘召回中文配置表与英文报价表）
+        # 3) 跨语种同义锚点命中（帮助西/德/俄/法/葡/阿/英询盘召回中文配置表与英文报价表）
         if expanded:
-            exp_hits = sum(1 for term in expanded if term in doc_lower)
+            exp_hits = sum(1 for term in expanded if KBEngine._term_matches(term, doc_lower))
             if exp_hits:
                 boost += min(0.22, 0.05 * exp_hits)
 
-        # 4) 语种亲和微调：避免非目标语种（印地/格鲁吉亚/阿语）挤占中文/西语/英语查询窗口
+        # 4) 语种亲和微调：避免非目标语种（印地/格鲁吉亚/阿语）挤占中文/西语/英语/德语/俄语查询窗口
         lang_adjust = 0.0
-        has_non_latin_other = bool(_NON_ARABIC_SCRIPT_RE.search(doc))
-        if query_lang in ("zh", "latin", "de"):
+        has_other_script = bool(_OTHER_SCRIPT_RE.search(doc))
+        if query_lang in ("zh", "latin", "de", "ru"):
             if query_lang == "de" and ("德语" in src_lower or "german" in src_lower):
                 lang_adjust += 0.12
-            elif has_non_latin_other:
+            elif query_lang == "ru" and re.search(r"[\u0400-\u04ff]", doc):
+                lang_adjust += 0.12
+            elif has_other_script:
                 lang_adjust -= 0.18
             elif query_lang == "zh" and re.search(r"[\u4e00-\u9fff]", doc):
                 lang_adjust += 0.10
-            elif query_lang == "latin" and not has_non_latin_other:
-                lang_adjust += 0.08
+            elif query_lang in ("latin", "de", "ru") and not has_other_script:
+                if query_lang == "latin":
+                    lang_adjust += 0.08
                 if re.search(r"[\u4e00-\u9fff]", doc) and "配置" in src_lower:
                     lang_adjust += 0.04
         elif query_lang == "ar" and _ARABIC_CHAR_RE.search(doc):
@@ -837,35 +963,52 @@ class KBEngine:
 
         return boost, lang_adjust
 
+    def _query_collection(self, vector: list[float], n_results: int) -> tuple[Any, dict, int]:
+        """读取集合并执行向量查询；若其他进程 reset 过集合，自动刷新句柄并重试一次。"""
+        for attempt in range(2):
+            try:
+                collection = self.collection
+                total = collection.count()
+                if total == 0:
+                    return collection, {}, 0
+                result = collection.query(
+                    query_embeddings=[vector],
+                    n_results=min(total, n_results),
+                    include=["documents", "metadatas", "distances"],
+                )
+                return collection, result, total
+            except Exception as exc:  # noqa: BLE001
+                if attempt == 0 and self._is_stale_collection_error(exc):
+                    logger.warning("检测到向量集合句柄失效（可能已被其他进程重置），正在刷新并重试")
+                    self._invalidate_collection()
+                    continue
+                raise
+        return self.collection, {}, 0
+
     def search(
         self,
         query: str,
         top_k: int | None = None,
         threshold: float | None = None,
     ) -> list[dict]:
-        """混合检索（向量语义 + 词法/型号精确匹配 + 跨语种重排与同产品去重）。"""
+        """混合检索（向量语义 + 词法/型号精确匹配 + 跨语种重排与同期次去重）。"""
         question = (query or "").strip()
         if not question:
             return []
 
         rag = self.config.get("rag") or {}
         limit = max(1, int(top_k if top_k is not None else rag.get("top_k") or 6))
-        min_score = float(threshold if threshold is not None else rag.get("similarity_threshold") or 0.0)
-
-        collection = self.collection
-        total = collection.count()
-        if total == 0:
-            return []
+        raw_threshold = rag.get("similarity_threshold") if threshold is None else threshold
+        min_score = float(0.0 if raw_threshold is None else raw_threshold)
 
         features = _extract_query_features(question)
         vector = self._embed([question])[0]
-        candidate_k = min(total, max(limit * 10, 60))
+        candidate_k = max(limit * 10, 60)
 
-        result = collection.query(
-            query_embeddings=[vector],
-            n_results=candidate_k,
-            include=["documents", "metadatas", "distances"],
-        )
+        collection, result, total = self._query_collection(vector, candidate_k)
+        if total == 0:
+            return []
+        candidate_k = min(total, candidate_k)
 
         documents = (result.get("documents") or [[]])[0]
         metadatas = (result.get("metadatas") or [[]])[0]
@@ -876,8 +1019,17 @@ class KBEngine:
 
         def _score_candidate(doc: str, meta: dict, vec_sim: float) -> dict:
             lex_boost, lang_adj = self._lexical_score(doc, str(meta.get("source") or ""), features)
+            # 无任何语义/词法相关性时，不叠加正向语种亲和分，防止无关问题仅靠语种加分跨过阈值
+            if lang_adj > 0 and vec_sim < 0.25 and lex_boost <= 0.0:
+                lang_adj = 0.0
             raw_score = vec_sim + lex_boost + lang_adj
             hybrid = max(0.0, min(1.0, raw_score))
+            has_num_match = False
+            if features["numbers"]:
+                doc_lower = (doc or "").lower()
+                has_num_match = any(
+                    re.search(rf"(?<!\d){re.escape(n)}(?!\d)", doc_lower) for n in features["numbers"]
+                )
             return {
                 "text": doc or "",
                 "source": str(meta.get("source") or "unknown"),
@@ -885,6 +1037,7 @@ class KBEngine:
                 "vec_score": round(vec_sim, 4),
                 "metadata": dict(meta),
                 "_raw_score": raw_score,
+                "_has_num_match": has_num_match,
                 "_item_key": _chunk_item_key(doc or "", meta),
             }
 
@@ -896,30 +1049,40 @@ class KBEngine:
             vec_sim = max(0.0, min(1.0, vec_sim))
             scored_pool.append(_score_candidate(doc or "", meta, vec_sim))
 
-        # 若查询包含明确型号数字且当前库规模适中，补充一次精确数字预筛，防止向量 Top-60 漏召回配置表/报价行
+        # 若查询包含明确型号数字且当前库规模适中，补充一次精确数字预筛并按标题匹配数排序
         if features["numbers"] and total > candidate_k and total <= 5000:
             all_docs = collection.get(include=["documents", "metadatas"])
             num_patterns = [re.compile(rf"(?<!\d){re.escape(n)}(?!\d)") for n in features["numbers"]]
-            extra_docs: list[str] = []
-            extra_metas: list[dict] = []
+            ranked_extras: list[tuple[int, int, str, dict]] = []
             for doc, meta in zip(all_docs.get("documents") or [], all_docs.get("metadatas") or []):
                 meta = meta or {}
                 cid = f"{meta.get('source', '')}:{meta.get('chunk_index', '')}"
                 if cid in seen_ids:
                     continue
-                if any(pat.search(doc or "") for pat in num_patterns):
+                text = doc or ""
+                total_hits = sum(1 for pat in num_patterns if pat.search(text))
+                if total_hits > 0:
                     seen_ids.add(cid)
-                    extra_docs.append(doc or "")
-                    extra_metas.append(meta)
-            if extra_docs:
+                    title = _strip_heading_source(text.splitlines()[0] if text else "")
+                    header_hits = sum(1 for pat in num_patterns if pat.search(title))
+                    ranked_extras.append((header_hits, total_hits, text, meta))
+            if ranked_extras:
+                ranked_extras.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                top_extras = ranked_extras[:40]
+                extra_docs = [item[2] for item in top_extras]
+                extra_metas = [item[3] for item in top_extras]
                 # 对补充命中的条目计算真实余弦向量相似度再参与统一重排
-                extra_vecs = self._embed(extra_docs[:40])
-                for doc, meta, evec in zip(extra_docs[:40], extra_metas[:40], extra_vecs):
+                extra_vecs = self._embed(extra_docs)
+                for doc, meta, evec in zip(extra_docs, extra_metas, extra_vecs):
                     vec_sim = max(0.0, min(1.0, sum(a * b for a, b in zip(vector, evec))))
                     scored_pool.append(_score_candidate(doc, meta, vec_sim))
 
-        # 按未截断混合分降序，剔除未达阈值条目
-        filtered = [item for item in scored_pool if item["score"] >= min_score]
+        # 按未截断混合分降序，剔除未达阈值或语义相关性过低（且无型号精确命中）的条目，防止无关提问误命中
+        min_vec_floor = min(0.22, min_score) if min_score > 0 else 0.0
+        filtered = [
+            item for item in scored_pool
+            if item["score"] >= min_score and (item["vec_score"] >= min_vec_floor or item["_has_num_match"])
+        ]
         filtered.sort(key=lambda item: (item["_raw_score"], item["vec_score"]), reverse=True)
 
         # 产品条目去重：同序号同类型（如多语种翻译的同一款机器报价）优先保留最高分 1 份，让配置表与不同型号都能进入上下文
@@ -930,6 +1093,7 @@ class KBEngine:
         for item in filtered:
             key = item.pop("_item_key")
             item.pop("_raw_score", None)
+            item.pop("_has_num_match", None)
             if key not in seen_keys:
                 seen_keys.add(key)
                 selected.append(item)
@@ -968,7 +1132,15 @@ class KBEngine:
     # 管理
     # ------------------------------------------------------------------ #
     def list_sources(self) -> list[dict]:
-        data = self.collection.get(include=["metadatas"])
+        for attempt in range(2):
+            try:
+                data = self.collection.get(include=["metadatas"])
+                break
+            except Exception as exc:  # noqa: BLE001
+                if attempt == 0 and self._is_stale_collection_error(exc):
+                    self._invalidate_collection()
+                    continue
+                raise
         stats: dict[str, dict] = {}
         for meta in data.get("metadatas") or []:
             meta = meta or {}
@@ -986,11 +1158,56 @@ class KBEngine:
                 entry["ingested_at"] = max(entry["ingested_at"], str(meta.get("ingested_at")))
         return sorted(stats.values(), key=lambda item: item["source"])
 
-    def delete_source(self, source: str) -> int:
-        existing = self.collection.get(where={"source": source}, include=[])
+    def _safe_unlink_upload(self, raw_path: str) -> None:
+        if not raw_path:
+            return
+        try:
+            upload_dir = get_paths(self.config)["upload_dir"].resolve()
+            candidate = Path(raw_path).resolve()
+            if upload_dir in candidate.parents and candidate.is_file():
+                candidate.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("清理上传文件失败（%s）：%s", raw_path, exc)
+
+    def get_source_paths(self, source: str) -> set[str]:
+        try:
+            existing = self.collection.get(where={"source": source}, include=["metadatas"])
+        except Exception:  # noqa: BLE001
+            return set()
+        return {
+            str((meta or {}).get("source_path") or "")
+            for meta in (existing.get("metadatas") or [])
+            if (meta or {}).get("source_path")
+        }
+
+    def cleanup_superseded_uploads(self, old_paths: set[str], keep_path: Path) -> None:
+        """上传同名文件成功后，清理 upload_dir 内已被替代的旧文件（避免磁盘无限膨胀）。"""
+        safe_keep = keep_path.resolve()
+        for raw in old_paths:
+            if raw and Path(raw).resolve() != safe_keep:
+                self._safe_unlink_upload(raw)
+
+    def delete_source(self, source: str, remove_file: bool = False) -> int:
+        existing = self.collection.get(where={"source": source}, include=["metadatas"] if remove_file else [])
         ids = existing.get("ids") or []
+        paths_to_remove = set()
+        if remove_file:
+            for meta in existing.get("metadatas") or []:
+                raw = str((meta or {}).get("source_path") or "")
+                if raw:
+                    paths_to_remove.add(raw)
         if ids:
             self.collection.delete(ids=ids)
+        if remove_file and paths_to_remove:
+            # 确认没有其他知识源引用相同磁盘文件后再删除
+            remaining = self.collection.get(include=["metadatas"])
+            still_used = {
+                str((meta or {}).get("source_path") or "")
+                for meta in (remaining.get("metadatas") or [])
+            }
+            for raw in paths_to_remove:
+                if raw not in still_used:
+                    self._safe_unlink_upload(raw)
         return len(ids)
 
     def reset(self) -> None:
@@ -1000,13 +1217,20 @@ class KBEngine:
             self.client.delete_collection(name)
         except Exception:  # noqa: BLE001 - collection 不存在时忽略
             pass
-        with self._init_lock:
-            self._collection = None
+        self._invalidate_collection()
 
     def stats(self) -> dict:
         rag = self.config.get("rag") or {}
         try:
-            chunks = self.collection.count()
+            for attempt in range(2):
+                try:
+                    chunks = self.collection.count()
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if attempt == 0 and self._is_stale_collection_error(exc):
+                        self._invalidate_collection()
+                        continue
+                    raise
             sources = len(self.list_sources())
         except Exception as exc:  # noqa: BLE001 - 展示层不因向量库异常崩溃
             return {"chunks": 0, "sources": 0, "error": str(exc)}

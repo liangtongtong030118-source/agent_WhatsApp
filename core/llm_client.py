@@ -5,10 +5,14 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 
 from .config_manager import load_config, load_prompt
+
+_CLIENT_CACHE: dict[tuple[str, str, float], Any] = {}
+_CLIENT_LOCK = threading.Lock()
 
 
 class LLMError(RuntimeError):
@@ -38,20 +42,36 @@ class LLMClient:
 
         api_key = str(self.llm.get("api_key") or "").strip()
         base_url = str(self.llm.get("base_url") or "").strip() or None
+        timeout = float(self.llm.get("timeout") or 60)
         if not api_key:
             raise LLMError("尚未配置大模型 API Key，请在管理后台「Prompt 与模型配置」中填写并保存。")
-        return OpenAI(
-            api_key=api_key,
-            base_url=base_url,
-            timeout=float(self.llm.get("timeout") or 60),
-            max_retries=0,  # 重试逻辑由本类控制，便于记录日志
-        )
+        cache_key = (base_url or "", api_key, timeout)
+        with _CLIENT_LOCK:
+            client = _CLIENT_CACHE.get(cache_key)
+            if client is None:
+                # 限制缓存条目数，防止频繁换 Key 占用连接池
+                if len(_CLIENT_CACHE) >= 8:
+                    _CLIENT_CACHE.clear()
+                client = OpenAI(
+                    api_key=api_key,
+                    base_url=base_url,
+                    timeout=timeout,
+                    max_retries=0,  # 重试逻辑由本类控制，便于记录日志
+                )
+                _CLIENT_CACHE[cache_key] = client
+            return client
 
     @staticmethod
     def _is_retryable(exc: Exception) -> bool:
+        status = getattr(exc, "status_code", None)
+        if isinstance(status, int):
+            if status in (400, 401, 403, 404, 422):
+                return False
+            if status in (429, 500, 502, 503, 504):
+                return True
         name = type(exc).__name__.lower()
         text = str(exc).lower()
-        if "authentication" in name or "permissiondenied" in name:
+        if "authentication" in name or "permissiondenied" in name or "badrequest" in name or "notfound" in name:
             return False
         if "invalid api key" in text or "invalid_api_key" in text or "401" in text or "403" in text:
             return False
@@ -85,9 +105,14 @@ class LLMClient:
                     max_tokens=max_tokens,
                     stream=False,
                 )
-                content = (response.choices[0].message.content or "").strip()
+                if not response.choices:
+                    raise LLMError("大模型未返回任何候选结果（choices 为空）")
+                choice = response.choices[0]
+                content = (getattr(choice.message, "content", None) or "").strip()
                 if not content:
-                    raise LLMError("大模型返回内容为空")
+                    finish = getattr(choice, "finish_reason", "")
+                    hint = "（输出可能被 max_tokens 截断或模型仅输出了思考内容）" if finish == "length" else ""
+                    raise LLMError(f"大模型返回内容为空{hint}")
                 return content
             except LLMError:
                 raise
@@ -142,7 +167,7 @@ class LLMClient:
             reply = self.chat(
                 [{"role": "user", "content": "只回复两个字：收到"}],
                 temperature=0.0,
-                max_tokens=16,
+                max_tokens=64,
             )
             return True, f"连接成功（模型 {self.llm.get('model')}）：{reply[:60]}"
         except LLMError as exc:

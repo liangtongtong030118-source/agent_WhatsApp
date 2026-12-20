@@ -26,6 +26,9 @@ $Time = Get-Date -Format 'HH:mm:ss'
 function Write-Log {
     param([string]$Text, [string]$Color = 'Gray')
     Write-Host $Text -ForegroundColor $Color
+    if ((Test-Path -LiteralPath $log) -and ((Get-Item -LiteralPath $log).Length -gt 5MB)) {
+        Move-Item -LiteralPath $log -Destination "$log.old" -Force
+    }
     Add-Content -LiteralPath $log -Value ("[$Date $Time] " + $Text) -Encoding UTF8
 }
 
@@ -34,8 +37,12 @@ Write-Log "  自动上传到 GitHub  $Date $Time" 'Cyan'
 Write-Log '==============================================' 'Cyan'
 
 # ---------- 1. 暂存变更 ----------
-git add -A 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { Write-Log '[失败] git add 出错，已中止。' 'Red'; exit 1 }
+$addOut = git add -A 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) {
+    Write-Log '[失败] git add 出错，已中止：' 'Red'
+    if ($addOut.Trim()) { Write-Log $addOut.Trim() 'Red' }
+    exit 1
+}
 
 # ---------- 2. 无变更则结束 ----------
 $changedFiles = @(git -c core.quotepath=false diff --cached --name-only)
@@ -48,21 +55,27 @@ if ($changedFiles.Count -eq 0) {
 $numStatLines = @(git -c core.quotepath=false diff --cached --numstat)
 $addDelMap = @{}
 foreach ($nl in $numStatLines) {
-    if ($nl -match '^(\S+)\s+(\S+)\s+(.+)$') { $addDelMap[$Matches[3]] = "$($Matches[1])/$($Matches[2])" }
+    if ($nl -match '^(\S+)\s+(\S+)\s+(.+)$') {
+        $rawPath = $Matches[3]
+        $addDelMap[$rawPath] = "$($Matches[1])/$($Matches[2])"
+    }
 }
 
 $nameStatusLines = @(git -c core.quotepath=false diff --cached --name-status)
 $details = @()
 foreach ($line in $nameStatusLines) {
-    if ($line -match '^(\S+)\s+(.+)$') {
-        $code = $Matches[1]; $path = $Matches[2]
+    $parts = $line -split "`t"
+    if ($parts.Count -ge 2) {
+        $code = $parts[0].Substring(0, 1)
+        $path = if ($parts.Count -ge 3) { "$($parts[1]) -> $($parts[2])" } else { $parts[1] }
+        $lookupPath = if ($parts.Count -ge 3) { $parts[2] } else { $parts[1] }
         $status = switch ($code) {
             'A' { '新增' } 'M' { '修改' } 'D' { '删除' } 'R' { '重命名' } 'C' { '复制' } default { $code }
         }
-        $ad = $addDelMap[$path]
+        $ad = $addDelMap[$lookupPath]
         if ($ad -match '^\d+/\d+$') {
-            $parts = $ad -split '/'
-            $lineDesc = "+$($parts[0]) 行 / -$($parts[1]) 行"
+            $adParts = $ad -split '/'
+            $lineDesc = "+$($adParts[0]) 行 / -$($adParts[1]) 行"
         } else {
             $lineDesc = '二进制文件或其他变更'
         }
@@ -78,11 +91,18 @@ Write-Log "以下变更将被提交：$count 个文件" 'Green'
 $details | ForEach-Object { Write-Log "  $_" }
 
 # ---------- 4. 提交 ----------
-git -c core.quotepath=false commit -m $commitMsg 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { Write-Log '[失败] git commit 出错，已中止。' 'Red'; exit 1 }
+$commitOut = git -c core.quotepath=false commit -m $commitMsg 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) {
+    Write-Log '[失败] git commit 出错，已撤回暂存并中止：' 'Red'
+    if ($commitOut.Trim()) { Write-Log $commitOut.Trim() 'Red' }
+    git reset | Out-Null
+    exit 1
+}
 
 # ---------- 5. 推送到 GitHub ----------
-$out = git push origin main 2>&1 | Out-String
+$branch = (git branch --show-current 2>&1 | Out-String).Trim()
+if (-not $branch) { $branch = 'main' }
+$out = git push origin $branch 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) {
     Write-Log '[失败] git push 失败：' 'Red'
     Write-Log $out 'Red'
@@ -90,5 +110,5 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-Write-Log "[成功] $Time 已推送到 GitHub（main 分支），提交说明已写入提交历史。" 'Green'
+Write-Log "[成功] $Time 已推送到 GitHub（$branch 分支），提交说明已写入提交历史。" 'Green'
 exit 0

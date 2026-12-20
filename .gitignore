@@ -11,6 +11,7 @@ __pycache__/
 config.json
 .env
 deploy/chatwoot/.env
+deploy/cloudflared/config.yml
 *.key
 *.pem
 secrets.*
