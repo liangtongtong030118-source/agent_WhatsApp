@@ -110,6 +110,58 @@ class ChatwootClient:
             json={"content": content, "message_type": message_type, "private": private},
         )
 
+    def send_attachment(
+        self,
+        conversation_id: int | str,
+        file_path: str | Any,
+        content: str = "",
+        message_type: str = "outgoing",
+        private: bool = False,
+        mime_type: str = "video/mp4",
+    ) -> dict:
+        """发送附件消息（如机器运行视频 MP4，multipart/form-data）。"""
+        from pathlib import Path
+
+        if not self.base_url:
+            raise ChatwootError("未配置 Chatwoot base_url，请在管理后台填写后保存。")
+        if not self.api_access_token:
+            raise ChatwootError("未配置 Chatwoot api_access_token，请在管理后台填写后保存。")
+
+        path = Path(file_path)
+        if not path.is_file():
+            raise ChatwootError(f"附件文件不存在：{path}")
+
+        url = f"{self.base_url}/api/v1/accounts/{self.account_id}/conversations/{conversation_id}/messages"
+        headers = {
+            "api_access_token": self.api_access_token,
+            "Accept": "application/json",
+        }
+        data = {
+            "content": content or "",
+            "message_type": message_type,
+            "private": "true" if private else "false",
+        }
+        try:
+            with path.open("rb") as fh:
+                files = {"attachments[]": (path.name, fh, mime_type)}
+                # 上传视频给予更长超时，且不走 POST 自动重试避免重复发送
+                response = self.session.post(
+                    url, headers=headers, data=data, files=files, timeout=max(self.timeout, 90)
+                )
+        except Exception as exc:  # noqa: BLE001
+            raise ChatwootError(f"发送附件到 Chatwoot 失败（{path.name}）：{exc}") from exc
+
+        if response.status_code >= 400:
+            raise ChatwootError(
+                f"Chatwoot 附件接口返回 {response.status_code}：{response.text[:300]}"
+            )
+        if not response.content:
+            return {}
+        try:
+            return response.json()
+        except ValueError:
+            return {}
+
     def toggle_status(self, conversation_id: int | str, status: str = "open") -> dict:
         """变更会话状态，status='open' 即转人工（重新打开）。"""
         return self._request(

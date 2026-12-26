@@ -18,6 +18,7 @@ secrets.*
 
 # ===== 运行数据与客户资料（体积大、含商业信息） =====
 data/uploads/
+data/videos/
 data/chroma_db/
 data/inquiries.db
 *.log

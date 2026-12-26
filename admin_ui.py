@@ -18,13 +18,16 @@ import streamlit as st
 
 from core.chatwoot_api import ChatwootClient
 from core.config_manager import (
+    AD_MAP_PATH,
     CONFIG_PATH,
     PROMPT_PATH,
     ensure_data_dirs,
     get_paths,
+    load_ad_mappings,
     load_config,
     load_prompt,
     mask_secret,
+    save_ad_mappings,
     save_prompt,
     update_config,
 )
@@ -32,12 +35,15 @@ from core.db_logger import (
     get_country_stats,
     get_daily_stats,
     get_handoff_logs,
+    get_inbox_stats,
     get_inquiries,
     get_totals,
     init_db,
+    list_known_inboxes,
 )
 from core.kb_engine import KBEngine
 from core.llm_client import LLMClient
+from core.video_manager import list_videos
 
 st.set_page_config(page_title="外贸 WhatsApp AI 客服后台", layout="wide")
 
@@ -55,6 +61,7 @@ STATUS_LABELS = {
 
 INQUIRY_COLUMNS = {
     "date": "日期",
+    "inbox_label": "WhatsApp账号",
     "phone": "客户号码",
     "country": "国家",
     "customer_name": "客户名称",
@@ -70,6 +77,7 @@ INQUIRY_COLUMNS = {
 
 HANDOFF_COLUMNS = {
     "date": "日期",
+    "inbox_label": "WhatsApp账号",
     "phone": "客户号码",
     "country": "国家",
     "reason": "转人工原因",
@@ -195,9 +203,10 @@ def render_sidebar(cfg: dict) -> None:
     )
     with st.sidebar.expander("Chatwoot 接入说明"):
         st.markdown(
-            "1. 在 Chatwoot「设置 → 集成 → Agent Bots」新建 Bot，回调地址填 "
-            "`http://host.docker.internal:8000/webhook/chatwoot`（Chatwoot 在 Docker 内时）；\n"
-            "2. 把 Bot 设为 WhatsApp 收件箱的 Agent Bot，负责把客户消息推给本系统；\n"
+            f"1. 在 Chatwoot「设置 → 集成 → Agent Bots」新建 Bot，回调地址填 "
+            f"`http://host.docker.internal:{BACKEND_PORT}/webhook/chatwoot`（Chatwoot 在 Docker 内时）；\n"
+            "2. **支持接入多个 WhatsApp 号**：在同一个 Chatwoot Account 下为每个号码分别创建 WhatsApp 收件箱（Inbox），"
+            "全部绑定同一个 Agent Bot 即可共用同一套产品知识库与提示词自动回复；\n"
             "3. 本页「API Access Token」要填**用户 Access Token**"
             "（个人设置 → Access Token），Bot Token 只能收 webhook、不能读历史与发消息；\n"
             "4. 人工客服在 Chatwoot 接待会话后写入人工接管标记，AI 自动停止抢话；"
@@ -555,6 +564,7 @@ def tab_config(cfg: dict, prompt: dict) -> None:
 
     # ---------------- Chatwoot ---------------- #
     st.subheader("4. Chatwoot 接入配置")
+    st.caption("同一 Chatwoot Account 下可接入多个 WhatsApp 收件箱，共用本页 Token、产品知识库与 System Prompt；看板自动按账号区分统计。")
     st.text_input("Chatwoot 地址", key="cw_base_url", placeholder="http://localhost:3000")
     col1, col2 = st.columns(2)
     with col1:
@@ -604,27 +614,41 @@ def tab_config(cfg: dict, prompt: dict) -> None:
 # --------------------------------------------------------------------------- #
 def tab_dashboard() -> None:
     today = date.today()
-    col1, col2, col3 = st.columns([2, 2, 1])
+    known_inboxes = list_known_inboxes()
+    inbox_options = ["全部"] + [item["inbox_id"] for item in known_inboxes]
+    inbox_label_map = {"全部": "全部 WhatsApp 账号"}
+    for item in known_inboxes:
+        inbox_label_map[item["inbox_id"]] = item["label"]
+
+    col1, col2, col3, col4 = st.columns([1.8, 1.8, 2.2, 1])
     start = col1.date_input("开始日期", value=today - timedelta(days=6), key="dash_start")
     end = col2.date_input("结束日期", value=today, key="dash_end")
-    col3.write("")
-    col3.button("刷新数据", width="stretch")
+    selected_inbox = col3.selectbox(
+        "WhatsApp 账号",
+        inbox_options,
+        format_func=lambda val: inbox_label_map.get(val, val),
+        key="dash_inbox",
+    )
+    col4.write("")
+    col4.button("刷新数据", width="stretch")
 
     start_str, end_str = str(start), str(end)
     if start > end:
         st.warning("开始日期不能晚于结束日期，请重新选择。")
         return
-    totals = get_totals(start_str, end_str)
+    inbox_filter = None if selected_inbox == "全部" else selected_inbox
+    totals = get_totals(start_str, end_str, inbox_id=inbox_filter)
 
-    m1, m2, m3, m4, m5 = st.columns(5)
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric("询盘会话数", totals.get("inquiries", 0))
     m2.metric("AI 回复次数", totals.get("ai_replies", 0))
     m3.metric("转人工会话", totals.get("handoffs", 0))
     m4.metric("转人工率", f"{float(totals.get('handoff_rate', 0)):.1%}")
     m5.metric("覆盖国家/地区", totals.get("countries", 0))
+    m6.metric("活跃 WhatsApp 号", totals.get("inboxes", 0))
 
     st.divider()
-    daily = pd.DataFrame(get_daily_stats(start_str, end_str))
+    daily = pd.DataFrame(get_daily_stats(start_str, end_str, inbox_id=inbox_filter))
     left, right = st.columns(2)
     with left:
         st.subheader("每日询盘趋势")
@@ -637,12 +661,33 @@ def tab_dashboard() -> None:
             st.line_chart(chart[["询盘数", "转人工"]])
     with right:
         st.subheader("国家/地区分布")
-        countries = pd.DataFrame(get_country_stats(start_str, end_str))
+        countries = pd.DataFrame(get_country_stats(start_str, end_str, inbox_id=inbox_filter))
         if countries.empty:
             st.info("所选时间段暂无数据")
         else:
             country_chart = countries.rename(columns={"country": "国家", "inquiries": "询盘数"}).set_index("国家")
             st.bar_chart(country_chart["询盘数"])
+
+    st.subheader("按 WhatsApp 账号分布")
+    inbox_rows = get_inbox_stats(start_str, end_str)
+    inbox_summary = pd.DataFrame(inbox_rows)
+    inbox_export = pd.DataFrame({"提示": ["该时间段无询盘记录"]})
+    if inbox_summary.empty:
+        st.info("所选时间段暂无账号数据")
+    else:
+        inbox_export = inbox_summary[["inbox_label", "inquiries", "ai_replies", "handoffs"]].rename(
+            columns={
+                "inbox_label": "WhatsApp账号",
+                "inquiries": "询盘会话数",
+                "ai_replies": "AI回复次数",
+                "handoffs": "转人工会话",
+            }
+        )
+        ic1, ic2 = st.columns([1.4, 1])
+        with ic1:
+            st.bar_chart(inbox_export.set_index("WhatsApp账号")[["询盘会话数", "转人工会话"]])
+        with ic2:
+            st.dataframe(inbox_export, width="stretch", hide_index=True)
 
     st.divider()
     st.subheader("询盘明细与导出")
@@ -653,11 +698,11 @@ def tab_dashboard() -> None:
         format_func=lambda val: STATUS_LABELS.get(val, val),
         key="dash_status",
     )
-    keyword = filter_col2.text_input("搜索（号码 / 客户名 / 消息内容）", key="dash_keyword")
+    keyword = filter_col2.text_input("搜索（号码 / 客户名 / 账号 / 消息内容）", key="dash_keyword")
 
-    rows = get_inquiries(start_str, end_str, status=status_filter, keyword=keyword)
+    rows = get_inquiries(start_str, end_str, status=status_filter, keyword=keyword, inbox_id=inbox_filter)
     inquiries = pd.DataFrame(rows)
-    logs = pd.DataFrame(get_handoff_logs(start_str, end_str))
+    logs = pd.DataFrame(get_handoff_logs(start_str, end_str, inbox_id=inbox_filter))
 
     if inquiries.empty:
         st.info("该时间段暂无询盘记录。")
@@ -677,8 +722,8 @@ def tab_dashboard() -> None:
                 [name for name in HANDOFF_COLUMNS.values() if name in handoff_frame.columns]
             ]
         st.download_button(
-            "导出 Excel（询盘明细 + 转人工日志）",
-            _excel_bytes({"询盘明细": display, "转人工日志": handoff_sheet}),
+            "导出 Excel（询盘明细 + 按账号汇总 + 转人工日志）",
+            _excel_bytes({"询盘明细": display, "按账号汇总": inbox_export, "转人工日志": handoff_sheet}),
             file_name=f"询盘统计_{start_str}_{end_str}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
@@ -687,7 +732,96 @@ def tab_dashboard() -> None:
         if logs.empty:
             st.info("该时间段无转人工记录。")
         else:
-            st.dataframe(logs.rename(columns=HANDOFF_COLUMNS), width="stretch", hide_index=True)
+            handoff_display = logs.rename(columns=HANDOFF_COLUMNS)
+            handoff_ordered = [name for name in HANDOFF_COLUMNS.values() if name in handoff_display.columns]
+            st.dataframe(handoff_display[handoff_ordered], width="stretch", hide_index=True)
+
+
+# --------------------------------------------------------------------------- #
+# Tab 5 广告与视频管理
+# --------------------------------------------------------------------------- #
+def tab_ads_videos(cfg: dict) -> None:
+    paths = get_paths(cfg)
+    videos_dir = paths["videos_dir"]
+    videos_dir.mkdir(parents=True, exist_ok=True)
+
+    st.subheader("1. 机器运行视频库（按文件名自动匹配）")
+    st.caption(
+        f"视频存放目录：`{videos_dir}` · 直接把视频放进这个文件夹（或在下方上传），"
+        "文件名写成对应机器名称即可（例如 `550数控固定双头锯.mp4`）。"
+        "大模型会根据客户语言和对话自动挑选最匹配的 1 个视频发送。"
+        "WhatsApp 官方直发限制单文件 ≤ 16 MB（超限会改为私有备注提醒人工）。"
+    )
+    uploaded_videos = st.file_uploader(
+        "上传机器运行视频（支持 mp4 / mov / webm，建议以机型命名）",
+        type=["mp4", "mov", "webm"],
+        accept_multiple_files=True,
+        key="vid_uploader",
+    )
+    if st.button("保存视频到视频库", type="primary", disabled=not uploaded_videos):
+        saved = 0
+        for file in uploaded_videos:
+            safe_name = re.sub(r"[^\w\u4e00-\u9fff.\- ]+", "_", file.name).strip()
+            target = videos_dir / safe_name
+            target.write_bytes(file.getbuffer())
+            saved += 1
+        st.success(f"已保存 {saved} 个视频，后端下一条消息即可自动匹配。")
+        st.rerun()
+
+    videos = list_videos(cfg)
+    if not videos:
+        st.info("暂无视频。把 MP4 文件放进 `data/videos/` 目录或直接在上方上传即可。")
+    else:
+        v_df = pd.DataFrame([
+            {
+                "文件名": item["name"],
+                "大小 (MB)": item["size_mb"],
+                "WhatsApp 直发": "可直发" if item["sendable"] else "超 16MB（仅提醒人工）",
+            }
+            for item in videos
+        ])
+        st.dataframe(v_df, width="stretch", hide_index=True)
+
+        del_col1, del_col2 = st.columns([3, 1])
+        del_target = del_col1.selectbox("选择要删除的视频", [item["name"] for item in videos], key="vid_del_select")
+        if del_col2.button("删除该视频", width="stretch"):
+            target_path = (videos_dir / del_target).resolve()
+            if videos_dir.resolve() in target_path.parents and target_path.is_file():
+                target_path.unlink(missing_ok=True)
+                st.success(f"已删除视频：{del_target}")
+                st.rerun()
+
+    st.divider()
+    st.subheader("2. Facebook 广告 → 机型对照表")
+    st.caption(
+        f"配置文件：`{AD_MAP_PATH}` · 以后每次新增广告，只需在这里加一行（填入广告 ID、广告标题关键词或默认问候语里的独特词），"
+        "保存后立即生效。这样即使客户第一句只说「你好 / 能多给点信息吗」，AI 也能直接用客户语言介绍对应机器并附上运行视频。"
+    )
+    current_maps = load_ad_mappings(force=True)
+    if not current_maps:
+        current_maps = [{"match_text": "", "machine": "", "note": ""}]
+    map_df = pd.DataFrame(current_maps).rename(columns={
+        "match_text": "广告ID或关键词",
+        "machine": "对应机型名称",
+        "note": "补充说明（可选）",
+    })
+    edited = st.data_editor(
+        map_df,
+        num_rows="dynamic",
+        width="stretch",
+        hide_index=True,
+        key="ad_map_editor",
+    )
+    if st.button("保存广告对照表（热更新）", type="primary"):
+        records = []
+        for row in edited.to_dict(orient="records"):
+            match_text = str(row.get("广告ID或关键词") or "").strip()
+            machine = str(row.get("对应机型名称") or "").strip()
+            note = str(row.get("补充说明（可选）") or "").strip()
+            if match_text and machine:
+                records.append({"match_text": match_text, "machine": machine, "note": note})
+        save_ad_mappings(records)
+        st.success(f"已保存 {len(records)} 条广告映射规则，后端下一条消息即生效。")
 
 
 # --------------------------------------------------------------------------- #
@@ -706,8 +840,8 @@ def main() -> None:
 
     _init_form_state(cfg, prompt)
 
-    knowledge_tab, search_tab, config_tab, dashboard_tab = st.tabs(
-        ["知识库管理", "检索测试", "Prompt 与模型配置", "每日询盘看板"]
+    knowledge_tab, search_tab, config_tab, dashboard_tab, ads_tab = st.tabs(
+        ["知识库管理", "检索测试", "Prompt 与模型配置", "每日询盘看板", "广告与视频"]
     )
     with knowledge_tab:
         tab_knowledge(cfg)
@@ -717,6 +851,8 @@ def main() -> None:
         tab_config(cfg, prompt)
     with dashboard_tab:
         tab_dashboard()
+    with ads_tab:
+        tab_ads_videos(cfg)
 
 
 main()

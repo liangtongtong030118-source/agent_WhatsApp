@@ -69,6 +69,13 @@ CREATE TABLE IF NOT EXISTS conversation_state (
     reason          TEXT,
     updated_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sent_videos (
+    conversation_id TEXT NOT NULL,
+    video_name      TEXT NOT NULL,
+    sent_at         TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, video_name)
+);
 """
 
 # 国际区号 → 国家/地区（按前缀长度从长到短匹配）
@@ -356,6 +363,32 @@ def reset_conversation_mode(conversation_id: str) -> None:
     _ensure_db()
     with _LOCK, _connect() as conn:
         conn.execute("DELETE FROM conversation_state WHERE conversation_id = ?", (str(conversation_id),))
+
+
+# --------------------------------------------------------------------------- #
+# 已发送视频记录（避免同一会话重复刷同一段运行视频）
+# --------------------------------------------------------------------------- #
+def has_sent_video(conversation_id: str, video_name: str) -> bool:
+    _ensure_db()
+    with _LOCK, _connect(write=False) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM sent_videos WHERE conversation_id = ? AND LOWER(video_name) = LOWER(?) LIMIT 1",
+            (str(conversation_id), str(video_name).strip()),
+        ).fetchone()
+    return row is not None
+
+
+def mark_video_sent(conversation_id: str, video_name: str) -> None:
+    _ensure_db()
+    with _LOCK, _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO sent_videos (conversation_id, video_name, sent_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (conversation_id, video_name) DO UPDATE SET sent_at = excluded.sent_at
+            """,
+            (str(conversation_id), str(video_name).strip(), _now()),
+        )
 
 
 # --------------------------------------------------------------------------- #

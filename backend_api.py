@@ -25,13 +25,16 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from core.chatwoot_api import ChatwootClient, ChatwootError
-from core.config_manager import ensure_data_dirs, load_config, load_prompt
+from core.config_manager import ensure_data_dirs, load_ad_mappings, load_config, load_prompt
 from core.db_logger import (
     detect_intent,
+    format_inbox_label,
     get_conversation_mode,
+    has_sent_video,
     init_db,
     make_summary,
     mark_handoff,
+    mark_video_sent,
     normalize_phone,
     set_conversation_mode,
     touch_inquiry,
@@ -39,6 +42,13 @@ from core.db_logger import (
 )
 from core.kb_engine import KBEngine
 from core.llm_client import LLMClient, LLMError
+from core.video_manager import (
+    extract_video_tag,
+    find_video_by_name,
+    format_video_menu,
+    list_videos,
+    match_ad_mapping,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,6 +60,10 @@ _KB: KBEngine | None = None
 _KB_LOCK = threading.Lock()
 _CONV_LOCKS: dict[str, threading.Lock] = {}
 _CONV_LOCKS_GUARD = threading.Lock()
+_INBOX_CACHE: dict[str, tuple[str, float]] = {}
+_INBOX_CACHE_LOCK = threading.Lock()
+_INBOX_CACHE_TTL = 300.0
+_INBOX_MISS_TTL = 60.0
 
 
 def get_kb() -> KBEngine:
@@ -162,10 +176,163 @@ def _verify_webhook_secret(request: Request, raw_body: bytes, secret: str) -> bo
     return bool(supplied) and hmac.compare_digest(str(supplied), secret)
 
 
+def _extract_inbox(payload: dict | None, conversation: dict | None) -> tuple[str, str]:
+    """从 Webhook 消息或会话中提取 (inbox_id, inbox_name)。"""
+    inbox_candidates = []
+    if isinstance(payload, dict) and isinstance(payload.get("inbox"), dict):
+        inbox_candidates.append(payload["inbox"])
+    if isinstance(conversation, dict):
+        if isinstance(conversation.get("inbox"), dict):
+            inbox_candidates.append(conversation["inbox"])
+        meta = conversation.get("meta")
+        if isinstance(meta, dict) and isinstance(meta.get("inbox"), dict):
+            inbox_candidates.append(meta["inbox"])
+
+    inbox_id = ""
+    inbox_name = ""
+    for item in inbox_candidates:
+        if not inbox_id and item.get("id") is not None:
+            inbox_id = str(item.get("id")).strip()
+        if not inbox_name and item.get("name"):
+            inbox_name = str(item.get("name")).strip()
+
+    if not inbox_id:
+        raw_id = None
+        if isinstance(conversation, dict):
+            raw_id = conversation.get("inbox_id")
+        if raw_id is None and isinstance(payload, dict):
+            raw_id = payload.get("inbox_id")
+        if raw_id is not None:
+            inbox_id = str(raw_id).strip()
+    return inbox_id, inbox_name
+
+
+def _resolve_inbox(
+    client: ChatwootClient,
+    payload: dict | None,
+    conversation: dict | None,
+) -> tuple[str, str]:
+    """解析来源 WhatsApp 收件箱；若 Webhook 未带名称，则按 TTL 缓存向 Chatwoot 补查一次。"""
+    inbox_id, inbox_name = _extract_inbox(payload, conversation)
+    if not inbox_id:
+        return "", inbox_name
+
+    now = time.time()
+    if inbox_name:
+        with _INBOX_CACHE_LOCK:
+            _INBOX_CACHE[inbox_id] = (inbox_name, now + _INBOX_CACHE_TTL)
+        return inbox_id, inbox_name
+
+    with _INBOX_CACHE_LOCK:
+        cached = _INBOX_CACHE.get(inbox_id)
+        if cached and cached[1] > now:
+            return inbox_id, cached[0]
+
+    fetched_name = ""
+    try:
+        info = client.get_inbox(inbox_id)
+        if isinstance(info, dict):
+            fetched_name = str(info.get("name") or "").strip()
+    except ChatwootError as exc:
+        logger.debug("查询收件箱名称失败 inbox=%s：%s", inbox_id, exc)
+    except Exception:  # noqa: BLE001 - 不影响正常回复流程
+        logger.debug("查询收件箱名称异常 inbox=%s", inbox_id, exc_info=True)
+
+    ttl = _INBOX_CACHE_TTL if fetched_name else _INBOX_MISS_TTL
+    with _INBOX_CACHE_LOCK:
+        _INBOX_CACHE[inbox_id] = (fetched_name, now + ttl)
+    return inbox_id, fetched_name
+
+
+def _extract_ad_text(batch: list[dict], conversation: dict | None) -> str:
+    """从 Meta Click-to-WhatsApp 广告 referral 字段或会话属性中汇总广告文本/ID。"""
+    parts: list[str] = []
+
+    def _collect(obj: Any) -> None:
+        if not isinstance(obj, dict):
+            return
+        for key in ("source_id", "headline", "body", "source_url", "ad_id", "ctwa_clid"):
+            val = obj.get(key)
+            if val:
+                parts.append(str(val).strip())
+
+    for item in batch:
+        if not isinstance(item, dict):
+            continue
+        _collect(item.get("referral"))
+        ca = item.get("content_attributes")
+        if isinstance(ca, dict):
+            _collect(ca.get("referral"))
+            _collect(ca)
+        if item.get("content"):
+            parts.append(str(item["content"]).strip())
+
+    if isinstance(conversation, dict):
+        for attr_key in ("additional_attributes", "custom_attributes"):
+            attrs = conversation.get(attr_key)
+            if isinstance(attrs, dict):
+                _collect(attrs.get("referral"))
+                _collect(attrs)
+
+    return " | ".join(dict.fromkeys(p for p in parts if p))
 def _conversation_status(conversation: dict | None) -> str:
     if not isinstance(conversation, dict):
         return ""
     return str(conversation.get("status") or "").lower()
+
+
+def _maybe_send_video(
+    client: ChatwootClient,
+    cfg: dict,
+    conversation_id: str,
+    video_names: list[str],
+) -> None:
+    """按大模型选出的视频文件名，校验存在/未发过/<=16MB 后发送给客户或备注提醒人工。"""
+    if not video_names:
+        return
+    chosen = None
+    for raw_name in video_names:
+        found = find_video_by_name(raw_name, cfg)
+        if found:
+            chosen = found
+            break
+    if not chosen:
+        logger.debug("大模型请求的视频不在 data/videos/ 中：%s", video_names)
+        return
+
+    if has_sent_video(conversation_id, chosen["name"]):
+        logger.info("[跳过视频] 本会话已发送过 %s | conv=%s", chosen["name"], conversation_id)
+        return
+
+    if not chosen["sendable"]:
+        logger.warning("[视频超限] %s (%.2f MB > 16 MB) | conv=%s", chosen["name"], chosen["size_mb"], conversation_id)
+        if (cfg.get("behavior") or {}).get("send_handoff_note", True):
+            try:
+                client.send_message(
+                    conversation_id,
+                    f"[AI 提示] 已匹配运行视频「{chosen['name']}」（{chosen['size_mb']} MB），"
+                    "超过 WhatsApp 16MB 直发限制，请同事手动发送或发视频链接。",
+                    private=True,
+                )
+            except ChatwootError as exc:
+                logger.warning("发送视频超限备注失败：%s", exc)
+        return
+
+    if _agent_took_over(client, conversation_id):
+        logger.warning("[防抢话] 人工已接管，取消发送视频 | conv=%s", conversation_id)
+        return
+
+    try:
+        client.send_attachment(
+            conversation_id,
+            chosen["path"],
+            content="",
+            mime_type=chosen["mime_type"],
+        )
+        mark_video_sent(conversation_id, chosen["name"])
+        logger.info("[已发视频] conv=%s video=%s (%.2f MB)", conversation_id, chosen["name"], chosen["size_mb"])
+    except ChatwootError as exc:
+        logger.error("发送运行视频失败 conv=%s video=%s：%s", conversation_id, chosen["name"], exc)
 
 
 def _match_handoff_keyword(text: str, keywords: list[str]) -> str:
@@ -345,8 +512,11 @@ def _do_handoff(
     customer_name: str,
     user_text: str,
     reason: str,
+    inbox_id: str = "",
+    inbox_name: str = "",
 ) -> None:
     """发送转人工话术 + 私有备注，变更会话状态并落库。"""
+    inbox_label = format_inbox_label(inbox_id, inbox_name)
     message = str(prompt_cfg.get("handoff_message") or "").strip() or "已为您转接人工客服，请稍候。"
     try:
         client.send_message(conversation_id, message)
@@ -356,9 +526,10 @@ def _do_handoff(
     behavior = cfg.get("behavior") or {}
     if behavior.get("send_handoff_note", True):
         try:
+            source_line = f"\n来源账号：{inbox_label}" if inbox_id or inbox_name else ""
             client.send_message(
                 conversation_id,
-                f"[AI 转人工] 原因：{reason}\n客户原话：{make_summary(user_text, 300)}",
+                f"[AI 转人工] 原因：{reason}{source_line}\n客户原话：{make_summary(user_text, 300)}",
                 private=True,
             )
         except ChatwootError as exc:
@@ -393,13 +564,21 @@ def _do_handoff(
             customer_name=customer_name,
             text=user_text,
             ai_replied=False,
+            inbox_id=inbox_id,
+            inbox_name=inbox_name,
         )
-        mark_handoff(conversation_id, reason=reason, note=make_summary(user_text, 300))
+        mark_handoff(
+            conversation_id,
+            reason=reason,
+            note=make_summary(user_text, 300),
+            inbox_id=inbox_id,
+            inbox_name=inbox_name,
+        )
         update_inquiry_summary(conversation_id, summary=make_summary(user_text), intent=detect_intent(user_text))
     except Exception:  # noqa: BLE001 - 落库失败不影响回复
         logger.exception("写入转人工记录失败")
 
-    logger.info("[转人工] conv=%s 原因=%s", conversation_id, reason)
+    logger.info("[转人工] conv=%s inbox=%s 原因=%s", conversation_id, inbox_label, reason)
 
 
 def process_batch(conversation_id: str, batch: list[dict]) -> None:
@@ -454,6 +633,9 @@ def _process_batch_locked(conversation_id: str, batch: list[dict]) -> None:
     )
 
     with ChatwootClient(cfg) as client:
+        inbox_id, inbox_name = _resolve_inbox(client, last, conversation)
+        inbox_label = format_inbox_label(inbox_id, inbox_name)
+
         # 纯图片/语音/文档消息：直接礼貌转人工，避免已读不回
         if not user_text and attachment_desc:
             if _agent_took_over(client, conversation_id):
@@ -463,6 +645,8 @@ def _process_batch_locked(conversation_id: str, batch: list[dict]) -> None:
                 client, cfg, prompt_cfg, conversation_id, contact_id, phone, customer_name,
                 f"[客户发送了附件：{attachment_desc}]",
                 f"客户发送了非文本消息（{attachment_desc}），需人工查看",
+                inbox_id=inbox_id,
+                inbox_name=inbox_name,
             )
             return
 
@@ -503,10 +687,19 @@ def _process_batch_locked(conversation_id: str, batch: list[dict]) -> None:
                     if not (item.get("role") == "assistant" and any(text in item.get("content", "") for text in canned))
                 ]
 
-        # 2) 人工关键词
+        # 2) 识别 Facebook/Click-to-WhatsApp 广告对应机型（热更新 ad_mappings.json）
+        ad_text = _extract_ad_text(batch, conversation)
+        ad_match = match_ad_mapping(ad_text, load_ad_mappings())
+        ad_machine = str(ad_match.get("machine") or "").strip() if ad_match else ""
+        ad_note = str(ad_match.get("note") or "").strip() if ad_match else ""
+        if ad_match:
+            logger.info("[识别广告] conv=%s 匹配='%s' -> 机型='%s'", conversation_id, ad_match.get("match_text"), ad_machine)
+
+        # 3) 人工关键词
         keyword = _match_handoff_keyword(user_text, behavior.get("handoff_keywords") or [])
 
-        # 3) RAG 检索
+        # 4) RAG 检索（命中广告机型时自动把机型名并入检索词，确保“你好/多给点信息”也能精准召回）
+        search_query = f"{ad_machine}\n{user_text}" if ad_machine else user_text
         hits: list[dict] = []
         kb_failed = False
         kb_error_msg = ""
@@ -514,7 +707,7 @@ def _process_batch_locked(conversation_id: str, batch: list[dict]) -> None:
             rag = cfg.get("rag") or {}
             raw_threshold = rag.get("similarity_threshold")
             hits = kb.search(
-                user_text,
+                search_query,
                 top_k=int(rag.get("top_k") or 6),
                 threshold=float(0.0 if raw_threshold is None else raw_threshold),
             )
@@ -530,7 +723,7 @@ def _process_batch_locked(conversation_id: str, batch: list[dict]) -> None:
             handoff_reason = f"命中人工关键词：{keyword}"
         elif kb_failed and behavior.get("auto_handoff_on_no_knowledge", True):
             handoff_reason = f"知识库检索异常，已转人工核实（{kb_error_msg or '未知错误'}）"
-        elif not hits and not small_talk and behavior.get("auto_handoff_on_no_knowledge", True):
+        elif not hits and not small_talk and not ad_machine and behavior.get("auto_handoff_on_no_knowledge", True):
             handoff_reason = "知识库未命中，无法自动回答"
 
         if handoff_reason:
@@ -538,27 +731,46 @@ def _process_batch_locked(conversation_id: str, batch: list[dict]) -> None:
                 logger.warning("[防抢话] 人工已接管，跳过转人工话术 | conv=%s", conversation_id)
                 return
             _do_handoff(
-                client, cfg, prompt_cfg, conversation_id, contact_id, phone, customer_name, user_text, handoff_reason
+                client, cfg, prompt_cfg, conversation_id, contact_id, phone, customer_name,
+                user_text, handoff_reason,
+                inbox_id=inbox_id,
+                inbox_name=inbox_name,
             )
             return
 
-        # 4) 生成回复（若同批包含附件，明确提示模型无法查看附件内容，避免臆测）
+        # 5) 生成回复（注入广告机型提示、附件提示与可用运行视频清单）
         context = kb.build_context(hits)
+        available_videos = list_videos(cfg)
+        video_menu = format_video_menu(available_videos)
+        if video_menu:
+            video_block = f"【可用机器运行视频】\n{video_menu}"
+            context = f"{context}\n\n{video_block}" if context else video_block
+
         question_for_llm = user_text
-        if attachment_desc:
-            question_for_llm = (
-                f"{user_text}\n\n"
-                f"（系统提示：客户同时发送了【{attachment_desc}】，你无法直接查看附件内容。"
-                "请先回答文字问题，并礼貌说明已收到附件，如需确认附件细节将安排同事跟进。）"
+        hints: list[str] = []
+        if ad_machine:
+            extra = f"，补充说明：{ad_note}" if ad_note else ""
+            hints.append(
+                f"客户通过广告进入，该广告对应机型为【{ad_machine}】{extra}。"
+                "即使用户只说了简短问候，也请直接用客户使用的语言重点介绍该机型。"
             )
+        if attachment_desc:
+            hints.append(
+                f"客户同时发送了【{attachment_desc}】，你无法直接查看附件内容。"
+                "请先回答文字问题，并礼貌说明已收到附件，如需确认附件细节将安排同事跟进。"
+            )
+        if hints:
+            question_for_llm = f"{user_text}\n\n（系统提示：{' '.join(hints)}）"
 
         used_fallback = False
         llm_error_msg = ""
+        requested_videos: list[str] = []
         try:
             result = LLMClient(cfg).generate_reply(
                 question=question_for_llm, context=context, history=history, prompt=prompt_cfg
             )
-            reply = str(result.get("reply") or "").strip()
+            raw_reply = str(result.get("reply") or "").strip()
+            reply, requested_videos = extract_video_tag(raw_reply)
         except LLMError as exc:
             logger.error("大模型调用失败：%s", exc)
             reply = ""
@@ -567,7 +779,7 @@ def _process_batch_locked(conversation_id: str, batch: list[dict]) -> None:
             used_fallback = True
             reply = str(prompt_cfg.get("fallback_reply") or "").strip() or "抱歉，我们稍后回复您。"
 
-        # 5) 发送前再次确认无人接管
+        # 6) 发送前再次确认无人接管
         if _agent_took_over(client, conversation_id):
             logger.warning("[防抢话] 人工已接管，丢弃本次自动回复 | conv=%s", conversation_id)
             return
@@ -575,12 +787,19 @@ def _process_batch_locked(conversation_id: str, batch: list[dict]) -> None:
         try:
             client.send_message(conversation_id, reply)
             if used_fallback:
-                logger.warning("[兜底回复] conv=%s 大模型失败，已发送兜底话术", conversation_id)
+                logger.warning("[兜底回复] conv=%s inbox=%s 大模型失败，已发送兜底话术", conversation_id, inbox_label)
             else:
-                logger.info("[已回复] conv=%s 命中%s条资料 | %s", conversation_id, len(hits), make_summary(reply, 80))
+                logger.info(
+                    "[已回复] conv=%s inbox=%s 命中%s条资料 | %s",
+                    conversation_id, inbox_label, len(hits), make_summary(reply, 80),
+                )
         except ChatwootError as exc:
             logger.error("发送回复失败：%s", exc)
             return
+
+        # 7) 若回复成功且大模型匹配到了对应机器运行视频，紧接着发送视频（同会话不重复发）
+        if not used_fallback and requested_videos:
+            _maybe_send_video(client, cfg, conversation_id, requested_videos)
 
         if used_fallback and behavior.get("send_handoff_note", True):
             try:
@@ -600,6 +819,8 @@ def _process_batch_locked(conversation_id: str, batch: list[dict]) -> None:
                 customer_name=customer_name,
                 text=user_text if not attachment_desc else f"{user_text} [附件:{attachment_desc}]",
                 ai_replied=not used_fallback,
+                inbox_id=inbox_id,
+                inbox_name=inbox_name,
             )
             update_inquiry_summary(
                 conversation_id, summary=make_summary(user_text), intent=detect_intent(user_text)
