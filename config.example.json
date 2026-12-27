@@ -57,6 +57,14 @@
     "window_seconds": 4.0,
     "max_wait_seconds": 15.0
   },
+  "followup": {
+    "enabled": true,
+    "interval_hours": 48.0,
+    "max_attempts": 2,
+    "check_interval_seconds": 600,
+    "send_note": true,
+    "abandon_label": "ai-abandoned"
+  },
   "behavior": {
     "enable_auto_reply": true,
     "use_history": true,

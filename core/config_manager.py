@@ -92,6 +92,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "window_seconds": 4.0,
         "max_wait_seconds": 15.0,
     },
+    "followup": {
+        "enabled": True,
+        "interval_hours": 48.0,
+        "max_attempts": 2,
+        "check_interval_seconds": 600,
+        "send_note": True,
+        "abandon_label": "ai-abandoned",
+    },
     "behavior": {
         "enable_auto_reply": True,
         "use_history": True,

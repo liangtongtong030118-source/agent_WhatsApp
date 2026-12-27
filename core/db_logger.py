@@ -76,6 +76,21 @@ CREATE TABLE IF NOT EXISTS sent_videos (
     sent_at         TEXT NOT NULL,
     PRIMARY KEY (conversation_id, video_name)
 );
+
+CREATE TABLE IF NOT EXISTS conversation_followup (
+    conversation_id   TEXT PRIMARY KEY,
+    inbox_id          TEXT DEFAULT '',
+    inbox_name        TEXT DEFAULT '',
+    last_customer_at  REAL NOT NULL,
+    last_ai_reply_at  REAL,
+    last_followup_at  REAL,
+    last_customer_msg TEXT DEFAULT '',
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    status            TEXT NOT NULL DEFAULT 'active',
+    stop_reason       TEXT DEFAULT '',
+    updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_followup_status ON conversation_followup (status);
 """
 
 # 国际区号 → 国家/地区（按前缀长度从长到短匹配）
@@ -389,6 +404,142 @@ def mark_video_sent(conversation_id: str, video_name: str) -> None:
             """,
             (str(conversation_id), str(video_name).strip(), _now()),
         )
+
+
+# --------------------------------------------------------------------------- #
+# 沉默客户定期自动跟进（默认每 48 小时一次，最多 2 次未回复则放弃）
+# --------------------------------------------------------------------------- #
+def record_customer_activity(
+    conversation_id: str,
+    text: str = "",
+    inbox_id: str = "",
+    inbox_name: str = "",
+    now_ts: float | None = None,
+) -> None:
+    """客户发来新消息时重置跟进计数并重新激活跟进状态。"""
+    _ensure_db()
+    ts = float(datetime.now().timestamp() if now_ts is None else now_ts)
+    with _LOCK, _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO conversation_followup (
+                conversation_id, inbox_id, inbox_name, last_customer_at,
+                last_followup_at, last_customer_msg, attempts, status, stop_reason, updated_at
+            ) VALUES (?, ?, ?, ?, NULL, ?, 0, 'active', '', ?)
+            ON CONFLICT (conversation_id) DO UPDATE SET
+                inbox_id = COALESCE(NULLIF(excluded.inbox_id, ''), conversation_followup.inbox_id),
+                inbox_name = COALESCE(NULLIF(excluded.inbox_name, ''), conversation_followup.inbox_name),
+                last_customer_at = excluded.last_customer_at,
+                last_followup_at = NULL,
+                last_customer_msg = COALESCE(NULLIF(excluded.last_customer_msg, ''), conversation_followup.last_customer_msg),
+                attempts = 0,
+                status = 'active',
+                stop_reason = '',
+                updated_at = excluded.updated_at
+            """,
+            (str(conversation_id), str(inbox_id or ""), str(inbox_name or ""), ts, make_summary(text, 200), _now()),
+        )
+
+
+def record_ai_reply_activity(
+    conversation_id: str,
+    inbox_id: str = "",
+    inbox_name: str = "",
+    now_ts: float | None = None,
+) -> None:
+    """AI 正常回复后记录时间点，作为下一次 48 小时跟进的计时起点。"""
+    _ensure_db()
+    ts = float(datetime.now().timestamp() if now_ts is None else now_ts)
+    with _LOCK, _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO conversation_followup (
+                conversation_id, inbox_id, inbox_name, last_customer_at,
+                last_ai_reply_at, attempts, status, stop_reason, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 0, 'active', '', ?)
+            ON CONFLICT (conversation_id) DO UPDATE SET
+                inbox_id = COALESCE(NULLIF(excluded.inbox_id, ''), conversation_followup.inbox_id),
+                inbox_name = COALESCE(NULLIF(excluded.inbox_name, ''), conversation_followup.inbox_name),
+                last_ai_reply_at = excluded.last_ai_reply_at,
+                updated_at = excluded.updated_at
+            """,
+            (str(conversation_id), str(inbox_id or ""), str(inbox_name or ""), ts, ts, _now()),
+        )
+
+
+def stop_followup(conversation_id: str, status: str = "stopped", reason: str = "") -> None:
+    """停止或放弃跟进（status: stopped / abandoned）。"""
+    _ensure_db()
+    with _LOCK, _connect() as conn:
+        conn.execute(
+            """
+            UPDATE conversation_followup
+               SET status = ?, stop_reason = ?, updated_at = ?
+             WHERE conversation_id = ?
+            """,
+            (status, str(reason or ""), _now(), str(conversation_id)),
+        )
+
+
+def mark_followup_sent(conversation_id: str, attempts: int, now_ts: float | None = None) -> None:
+    _ensure_db()
+    ts = float(datetime.now().timestamp() if now_ts is None else now_ts)
+    with _LOCK, _connect() as conn:
+        conn.execute(
+            """
+            UPDATE conversation_followup
+               SET last_followup_at = ?, attempts = ?, updated_at = ?
+             WHERE conversation_id = ?
+            """,
+            (ts, int(attempts), _now(), str(conversation_id)),
+        )
+
+
+def get_due_followups(
+    interval_hours: float = 48.0,
+    max_attempts: int = 2,
+    now_ts: float | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """返回 (待发送跟进列表, 待标记放弃列表)。"""
+    _ensure_db()
+    now = float(datetime.now().timestamp() if now_ts is None else now_ts)
+    cutoff = now - max(0.01, float(interval_hours)) * 3600.0
+    max_n = max(1, int(max_attempts))
+    with _LOCK, _connect(write=False) as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+              FROM conversation_followup
+             WHERE status = 'active'
+               AND COALESCE(last_followup_at, last_ai_reply_at, last_customer_at) <= ?
+             ORDER BY COALESCE(last_followup_at, last_ai_reply_at, last_customer_at) ASC
+            """,
+            (cutoff,),
+        ).fetchall()
+    due_send: list[dict] = []
+    due_abandon: list[dict] = []
+    for row in rows:
+        item = dict(row)
+        item["inbox_label"] = format_inbox_label(item.get("inbox_id"), item.get("inbox_name"))
+        if int(item.get("attempts") or 0) >= max_n:
+            due_abandon.append(item)
+        else:
+            due_send.append(item)
+    return due_send, due_abandon
+
+
+def get_followup_summary() -> dict[str, int]:
+    _ensure_db()
+    counts = {"active": 0, "abandoned": 0, "stopped": 0}
+    with _LOCK, _connect(write=False) as conn:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM conversation_followup GROUP BY status"
+        ).fetchall()
+    for row in rows:
+        status = str(row["status"] or "")
+        if status in counts:
+            counts[status] = int(row["cnt"] or 0)
+    return counts
 
 
 # --------------------------------------------------------------------------- #
