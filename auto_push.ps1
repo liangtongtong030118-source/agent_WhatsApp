@@ -85,7 +85,7 @@ foreach ($line in $nameStatusLines) {
 
 $statText = (git -c core.quotepath=false diff --cached --stat | Out-String).Trim()
 $count = $changedFiles.Count
-$commitMsg = "[$Date] 每日自动上传：$count 个文件变更`n`n" + ($details -join "`n") + "`n`n" + $statText
+$commitMsg = "外贸 WhatsApp AI 客服系统（Chatwoot + 知识库 + 大模型）· $Date 更新`n`n" + ($details -join "`n") + "`n`n" + $statText
 
 Write-Log "以下变更将被提交：$count 个文件" 'Green'
 $details | ForEach-Object { Write-Log "  $_" }
