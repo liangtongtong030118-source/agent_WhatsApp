@@ -233,7 +233,7 @@ Meta 要求回调地址必须是公网 `https://` 网址：
 | `data\chroma_db\` | 向量知识库索引 | 删了可在后台重新上传/重建。 |
 | `data\inquiries.db` | 所有询盘统计与转人工记录 | **业务数据**，建议定期复制备份一份。 |
 | `logs\` | 后台脚本运行日志（自动 10MB 轮转） | 排查报错时看这里。 |
-| `auto_push.bat` / `auto_push.ps1` | 每天 09:00 自动把**代码变更**备份到你的 GitHub（排除密钥和数据） | 可在 `auto_push.log` 里核对是否推送成功。 |
+| `auto_push.bat` / `auto_push.ps1` | 本机自动上传脚本：每天 09:00 把**代码变更**备份到你的 GitHub（排除密钥、数据和脚本自身） | 只存在本机，不上传 GitHub；可在 `auto_push.log` 里核对推送记录。 |
 
 ---
 

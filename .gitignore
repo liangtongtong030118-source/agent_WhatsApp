@@ -24,6 +24,12 @@ data/inquiries.db
 *.log
 logs/
 
+# ===== 自动上传脚本（只在本机跑，不进 GitHub） =====
+auto_push.ps1
+auto_push.bat
+auto_push.log
+auto_push.log.old
+
 # ===== 系统文件 =====
 Thumbs.db
 Desktop.ini
